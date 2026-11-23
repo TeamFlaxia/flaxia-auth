@@ -21,6 +21,16 @@ export function requestIp(c: { req: { header(name: string): string | undefined }
   return value.length <= 64 && /^[0-9a-fA-F:.]+$/.test(value) ? value : 'invalid';
 }
 
+/**
+ * Like {@link requestIp}, but returns null when the request did not come
+ * through Cloudflare with a usable client IP. OAuth rate limits must not fall
+ * back to a shared bucket: refuse the request instead.
+ */
+export function trustedRequestIp(c: { req: { header(name: string): string | undefined } }): string | null {
+  const ip = requestIp(c);
+  return ip === 'invalid' ? null : ip;
+}
+
 // Constant-time comparison of two strings. Used for secret and PKCE checks
 // where the values are already hashes, so length is not a secret.
 export function constantTimeEqual(a: string, b: string): boolean {

@@ -8,6 +8,7 @@ export const RETURN_URIS = [
   'http://localhost:8787/api/auth/callback',
   'http://localhost:8788/api/auth/callback',
   'http://localhost:3000/api/auth/callback',
+  'http://localhost:8794/api/auth/callback',
   // Native apps return through a custom scheme, then redeem the code with the
   // native HTTP transport.
   'flaxia://auth/callback',

@@ -14,6 +14,7 @@
 import { getCookie } from 'hono/cookie';
 import { getProvider } from './registry.ts';
 import { hashState, isValidCodeVerifier, isValidState, newTransaction, transactionExpired, transactionFromRow } from './flow.ts';
+import { constantTimeEqual } from '../util.ts';
 import { isValidProviderSub, parseConnectionMetadata } from './store.ts';
 import { sealTo } from './seal.ts';
 
@@ -41,6 +42,7 @@ const RETURN_URIS = [
   'http://localhost:3000/settings/connections',
   'http://localhost:8787/settings/connections',
   'http://localhost:8788/settings/connections',
+  'http://localhost:8794/settings/connections',
 ] as const;
 
 const returnUriAllowed = (value: unknown): value is string =>
@@ -53,6 +55,14 @@ const providerId = (value: string | undefined): string | null => {
 };
 
 const callbackUri = (provider: string): string => `${AUTH_ORIGIN}${CALLBACK_PATH}/${provider}/callback`;
+
+/** The callback returns the code in the URL, so never leak it through Referer. */
+const redirectTo = (ctx: ConnectionContext, location: string): Response => {
+  const response = ctx.redirect(location);
+  response.headers.set('Referrer-Policy', 'no-referrer');
+  response.headers.set('Cache-Control', 'no-store');
+  return response;
+};
 
 /** The PKCE challenge for a verifier, base64url without padding. */
 const codeChallenge = async (verifier: string): Promise<string> => {
@@ -114,11 +124,24 @@ export async function handleStart(ctx: ConnectionContext, providerParam: string 
   });
   const now = new Date().toISOString();
   await ctx.env.DB.prepare('DELETE FROM oauth_transactions WHERE expires_at <= ?').bind(now).run();
+  // Store the browser's PKCE challenge (SHA-256 of the verifier) so the
+  // exchange can prove the caller holds the same verifier. The column name is
+  // historical; the value is the challenge, never the verifier itself.
+  transaction.code_verifier_hash = challenge;
   await ctx.env.DB.prepare(
     `INSERT INTO oauth_transactions (id, user_id, provider, state_hash, code_verifier_hash, redirect_uri, return_uri, expires_at)
-     VALUES (?, ?, ?, ?, NULL, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   )
-    .bind(transaction.id, user.id, provider, transaction.state_hash, transaction.redirect_uri, transaction.return_uri, transaction.expires_at)
+    .bind(
+      transaction.id,
+      user.id,
+      provider,
+      transaction.state_hash,
+      transaction.code_verifier_hash,
+      transaction.redirect_uri,
+      transaction.return_uri,
+      transaction.expires_at,
+    )
     .run();
 
   const definition = getProvider(provider)!;
@@ -172,7 +195,7 @@ export async function handleCallback(ctx: ConnectionContext, providerParam: stri
   if (user && transaction.user_id !== user.id) {
     const target = new URL(returnUri);
     target.searchParams.set('oauth_error', 'account_mismatch');
-    return ctx.redirect(target.toString());
+    return redirectTo(ctx, target.toString());
   }
 
   // Consume the transaction atomically. A second callback with the same state
@@ -186,12 +209,12 @@ export async function handleCallback(ctx: ConnectionContext, providerParam: stri
   if (error) {
     const target = new URL(returnUri);
     target.searchParams.set('oauth_error', error.slice(0, 64));
-    return ctx.redirect(target.toString());
+    return redirectTo(ctx, target.toString());
   }
   if (!code || code.length > 512) {
     const target = new URL(returnUri);
     target.searchParams.set('oauth_error', 'missing_code');
-    return ctx.redirect(target.toString());
+    return redirectTo(ctx, target.toString());
   }
   // The code and the transaction id travel back to the browser, which
   // performs the exchange. No credential is involved.
@@ -200,7 +223,7 @@ export async function handleCallback(ctx: ConnectionContext, providerParam: stri
   target.searchParams.set('oauth_state', state);
   target.searchParams.set('oauth_provider', provider);
   target.searchParams.set('oauth_transaction', transaction.id);
-  return ctx.redirect(target.toString());
+  return redirectTo(ctx, target.toString());
 }
 
 /**
@@ -269,6 +292,16 @@ export async function handleExchange(ctx: ConnectionContext, providerParam: stri
   if (transaction.state_hash !== await hashState(state)) {
     return ctx.json({ error: 'Invalid transaction' }, 400);
   }
+  const verifier = body.code_verifier;
+  if (transaction.code_verifier_hash !== null) {
+    // Bind the exchange to the verifier the browser used at `/start`.
+    // Otherwise anyone who learns the state could consume the transaction with
+    // their own code and verifier.
+    if (!isValidCodeVerifier(verifier)) return ctx.json({ error: 'Invalid transaction' }, 400);
+    if (!constantTimeEqual(transaction.code_verifier_hash, await hashState(verifier))) {
+      return ctx.json({ error: 'Invalid transaction' }, 400);
+    }
+  }
   const now = new Date().toISOString();
   if (transaction.consumed_at === null || transaction.exchanged_at !== null || transactionExpired(transaction, now)) {
     return ctx.json({ error: 'Invalid transaction' }, 400);
@@ -296,7 +329,6 @@ export async function handleExchange(ctx: ConnectionContext, providerParam: stri
     client_id: clientId,
     redirect_uri: callbackUri(provider),
   });
-  const verifier = body.code_verifier;
   if (isValidCodeVerifier(verifier)) params.set('code_verifier', verifier);
   const clientSecret = definition.clientSecretEnv
     ? (ctx.env as Record<string, unknown>)[definition.clientSecretEnv]

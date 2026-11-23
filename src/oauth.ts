@@ -17,7 +17,7 @@ import { getCookie } from 'hono/cookie';
 import { bodyLimit } from 'hono/body-limit';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { cookieName, sessionUser, User } from './session';
-import { constantTimeEqual, expiry, random, requestIp, rateLimit, sha256url } from './util';
+import { constantTimeEqual, expiry, random, rateLimit, sha256url, trustedRequestIp } from './util';
 import { corsAnyOrigin, corsRegisteredOrigins } from './oauth/cors';
 import { detectConsentLanguage, renderConsentPage } from './oauth/consent';
 
@@ -203,6 +203,19 @@ function jsonError(c: OAuthContext, status: ContentfulStatusCode, error: string,
   return c.json({ error, ...(description ? { error_description: description } : {}) }, status);
 }
 
+/**
+ * Refuse an OAuth request that has no trusted client IP instead of collapsing
+ * every such caller into one shared rate-limit bucket.
+ */
+async function ipRateLimit(c: OAuthContext, bucket: string, limit: number): Promise<Response | null> {
+  const ip = trustedRequestIp(c);
+  if (!ip) return jsonError(c, 503, 'ip_unavailable', 'client IP is required');
+  if (await rateLimit(c.env.DB, `${bucket}:ip:${ip}`, limit)) {
+    return jsonError(c, 429, 'rate_limited', 'too many requests');
+  }
+  return null;
+}
+
 export function createOAuthApp(): Hono<{ Bindings: Env }> {
   const oauth = new Hono<{ Bindings: Env }>();
   oauth.use('/.well-known/*', corsAnyOrigin);
@@ -299,7 +312,8 @@ export function createOAuthApp(): Hono<{ Bindings: Env }> {
     if (state.length > 1024) return redirectError(redirectUri, 'invalid_request', 'state is too long');
     if (nonce.length > 1024) return redirectError(redirectUri, 'invalid_request', 'nonce is too long');
 
-    if (await rateLimit(c.env.DB, `oauth-authorize:ip:${requestIp(c)}`, 60)) return jsonError(c, 429, 'rate_limited', 'too many requests');
+    const authorizeLimited = await ipRateLimit(c, 'oauth-authorize', 60);
+    if (authorizeLimited) return authorizeLimited;
 
     const sessionToken = getCookie(c, cookieName);
     const user = await sessionUser(c.env.DB, sessionToken);
@@ -476,7 +490,8 @@ export function createOAuthApp(): Hono<{ Bindings: Env }> {
     const clientId = form.get('client_id') ?? basic?.clientId ?? '';
     const clientSecret = form.get('client_secret') ?? basic?.secret ?? '';
 
-    if (await rateLimit(c.env.DB, `oauth-token:ip:${requestIp(c)}`, 60)) return jsonError(c, 429, 'rate_limited', 'too many requests');
+    const tokenLimited = await ipRateLimit(c, 'oauth-token', 60);
+    if (tokenLimited) return tokenLimited;
     const client = await authenticateClient(c.env.DB, clientId, clientSecret);
     if (!client) return jsonError(c, 401, 'invalid_client', 'client authentication failed');
     if (await rateLimit(c.env.DB, `oauth-token:client:${client.client_id}`, 120)) return jsonError(c, 429, 'rate_limited', 'too many requests');
@@ -552,7 +567,8 @@ export function createOAuthApp(): Hono<{ Bindings: Env }> {
   };
 
   const userinfo = async (c: OAuthContext, token: string | null): Promise<Response> => {
-    if (await rateLimit(c.env.DB, `oauth-userinfo:ip:${requestIp(c)}`, 120)) return jsonError(c, 429, 'rate_limited', 'too many requests');
+    const userinfoLimited = await ipRateLimit(c, 'oauth-userinfo', 120);
+    if (userinfoLimited) return userinfoLimited;
     if (!token) {
       c.header('WWW-Authenticate', 'Bearer');
       return jsonError(c, 401, 'invalid_token', 'missing bearer token');
@@ -599,7 +615,8 @@ export function createOAuthApp(): Hono<{ Bindings: Env }> {
     if (!contentType.toLowerCase().includes('application/x-www-form-urlencoded')) return jsonError(c, 400, 'invalid_request', 'expected application/x-www-form-urlencoded');
     let form: URLSearchParams;
     try { form = new URLSearchParams(await c.req.text()); } catch { return jsonError(c, 400, 'invalid_request', 'invalid body'); }
-    if (await rateLimit(c.env.DB, `oauth-revoke:ip:${requestIp(c)}`, 60)) return jsonError(c, 429, 'rate_limited', 'too many requests');
+    const revokeLimited = await ipRateLimit(c, 'oauth-revoke', 60);
+    if (revokeLimited) return revokeLimited;
     const basic = basicAuth(c);
     const clientId = form.get('client_id') ?? basic?.clientId ?? '';
     const clientSecret = form.get('client_secret') ?? basic?.secret ?? '';

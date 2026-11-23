@@ -5,7 +5,10 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:net';
+import { createHash } from 'node:crypto';
 import { generateSalt, computeVerifier, clientStep1, clientStep2 } from '../src/srp.ts';
+
+const sha256url = value => createHash('sha256').update(value).digest('base64url');
 
 const wrangler = join(process.cwd(), 'node_modules', 'wrangler', 'bin', 'wrangler.js');
 const encode = bytes => Buffer.from(bytes).toString('base64');
@@ -368,9 +371,10 @@ test('a server-exchange provider refuses a browser exchange and seals the result
 
   // A server exchange requires the transaction that produced the code.
   const state = 'g'.repeat(43);
+  const verifier = 'v'.repeat(64);
   const started = await request('/api/connections/github/start', {
     cookie,
-    body: { state, code_challenge: 'c'.repeat(43) },
+    body: { state, code_challenge: sha256url(verifier) },
   });
   assert.equal(started.status, 200, await started.clone().text());
   const start = await started.json();
@@ -393,9 +397,23 @@ test('a server-exchange provider refuses a browser exchange and seals the result
   });
   assert.equal(noKey.status, 400);
 
-  // With a key, the result comes back sealed and carries no token.
+  // A different verifier cannot consume the transaction.
   const keys = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
   const publicKey = encode(new Uint8Array(await crypto.subtle.exportKey('spki', keys.publicKey)));
+  const wrongVerifier = await request('/api/connections/github/exchange', {
+    cookie,
+    body: {
+      transaction_id: start.transaction_id,
+      state,
+      code: 'auth-code',
+      client_public_key: publicKey,
+      code_verifier: 'w'.repeat(64),
+    },
+  });
+  assert.equal(wrongVerifier.status, 400);
+
+  // With the matching verifier and a key, the result comes back sealed and
+  // carries no token.
   const exchanged = await request('/api/connections/github/exchange', {
     cookie,
     body: {
@@ -403,6 +421,7 @@ test('a server-exchange provider refuses a browser exchange and seals the result
       state,
       code: 'auth-code',
       client_public_key: publicKey,
+      code_verifier: verifier,
     },
   });
   // GitHub is not reachable from the test environment, so the exchange fails

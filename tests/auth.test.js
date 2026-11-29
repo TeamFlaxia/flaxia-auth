@@ -69,6 +69,11 @@ test('authentication API with a local D1 database', { timeout: 60000 }, async t 
     method, headers: { origin, 'CF-Connecting-IP': ip, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...(cookie ? { cookie } : {}) },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
+  const query = sql => {
+    const result = spawnSync(process.execPath, [wrangler, 'd1', 'execute', 'flaxia-auth-prod', '--local', '--persist-to', directory, '--command', sql, '--json'], { encoding: 'utf8', env: { ...process.env, CI: 'true' } });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout)[0].results;
+  };
   const preflight = await fetch(`${base}/api/auth/register`, { method: 'OPTIONS', headers: { Origin: 'https://flaxia.app', 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'content-type' } });
   assert.equal(preflight.status, 204);
   assert.equal(preflight.headers.get('access-control-allow-origin'), 'https://flaxia.app');
@@ -150,7 +155,9 @@ test('authentication API with a local D1 database', { timeout: 60000 }, async t 
   const loginProof = await clientStep2(password, decode(loginChallenge.salt), loginFirst.a, decode(loginChallenge.B), loginChallenge.srp_kdf);
   const loginBody = { challenge_id: loginChallenge.challenge_id, A: encode(loginProof.A), M1: encode(loginProof.M1) };
   assert.equal((await (await request('/api/auth/reauth/verify', { cookie: session, body: loginBody })).json()).valid, false);
-  assert.equal((await request('/api/auth/login/verify', { body: loginBody, ip: '192.0.2.70' })).status, 200);
+  const secondLogin = await request('/api/auth/login/verify', { body: loginBody, ip: '192.0.2.70' });
+  assert.equal(secondLogin.status, 200);
+  const secondarySession = secondLogin.headers.get('set-cookie').split(';')[0];
   const reauth = await reauthProof();
   assert.equal((await (await request('/api/auth/reauth/verify', { cookie: session, body: reauth })).json()).valid, true);
   assert.equal((await (await request('/api/auth/reauth/verify', { cookie: session, body: reauth })).json()).valid, false);
@@ -158,7 +165,22 @@ test('authentication API with a local D1 database', { timeout: 60000 }, async t 
   const newVerifier = await computeVerifier(password, newSalt);
   const update = { srp_salt: encode(newSalt), srp_verifier: encode(newVerifier), srp_group: '2048', srp_kdf: 'pbkdf2-600k-v2' };
   assert.equal((await request('/api/auth/upgrade-srp', { cookie: session, body: update })).status, 400);
+  // Seed a second session with OAuth tokens so the cascade can be verified.
+  const currentToken = session.slice('__Host-flaxia_session='.length);
+  const secondaryToken = secondarySession.slice('__Host-flaxia_session='.length);
+  query("INSERT OR IGNORE INTO oauth_clients (client_id, client_name, redirect_uris) VALUES ('session-invalidation-client', 'Session Test', 'https://client.example/callback')");
+  query(`INSERT INTO oauth_access_tokens (token_hash, client_id, user_id, session_id, scope, expires_at) VALUES ('session-invalidation-access', 'session-invalidation-client', '${registeredUser.id}', '${secondaryToken}', 'openid', '2099-01-01T00:00:00.000Z')`);
+  query(`INSERT INTO oauth_refresh_tokens (token_hash, client_id, user_id, session_id, scope, expires_at) VALUES ('session-invalidation-refresh', 'session-invalidation-client', '${registeredUser.id}', '${secondaryToken}', 'openid', '2099-01-01T00:00:00.000Z')`);
+  assert.equal(query(`SELECT count(*) AS count FROM oauth_access_tokens WHERE session_id = '${secondaryToken}'`)[0].count, 1);
   assert.equal((await request('/api/auth/upgrade-srp', { cookie: session, body: { ...update, current_srp: await reauthProof() } })).status, 200);
+  // The session used for the change survives; every other session and its
+  // OAuth tokens (sessions.id FK cascade) are gone.
+  assert.equal((await request('/api/auth/me', { method: 'GET', cookie: session })).status, 200);
+  assert.equal((await request('/api/auth/me', { method: 'GET', cookie: registrationSession })).status, 401);
+  assert.equal((await request('/api/auth/me', { method: 'GET', cookie: secondarySession })).status, 401);
+  assert.deepEqual(query(`SELECT id FROM sessions WHERE user_id = '${registeredUser.id}' ORDER BY id`).map(row => row.id), [currentToken]);
+  assert.equal(query(`SELECT count(*) AS count FROM oauth_access_tokens WHERE session_id = '${secondaryToken}'`)[0].count, 0);
+  assert.equal(query(`SELECT count(*) AS count FROM oauth_refresh_tokens WHERE session_id = '${secondaryToken}'`)[0].count, 0);
   const logout = await request('/api/auth/logout', { cookie: cookie.split(';')[0] });
   assert.equal(logout.status, 200);
   assert.match(logout.headers.get('set-cookie'), /Max-Age=0/i);
@@ -324,11 +346,6 @@ test('authentication API with a local D1 database', { timeout: 60000 }, async t 
   const invalidAuthorization = await request('/api/auth/flaxia/authorize', { cookie: authCookie, body: { challenge: invalidChallenge }, ip: '192.0.2.13' });
   assert.equal(invalidAuthorization.status, 200);
   const invalidCode = (await invalidAuthorization.json()).code;
-  const query = sql => {
-    const result = spawnSync(process.execPath, [wrangler, 'd1', 'execute', 'flaxia-auth-prod', '--local', '--persist-to', directory, '--command', sql, '--json'], { encoding: 'utf8', env: { ...process.env, CI: 'true' } });
-    assert.equal(result.status, 0, result.stderr);
-    return JSON.parse(result.stdout)[0].results;
-  };
   const grantCount = query('SELECT count(*) AS count FROM flaxia_session_grants')[0].count;
   query("UPDATE users SET srp_group = '' WHERE id = 'needs-upgrade'");
   assert.equal((await bridgePost('/api/flaxia/exchange', { code: invalidCode, verifier: invalidVerifier })).status, 401);
@@ -340,6 +357,18 @@ test('authentication API with a local D1 database', { timeout: 60000 }, async t 
   assert.deepEqual(races.map(r => r.status).sort(), [200, 401]);
   for (let i = 0; i < 4; i++) assert.equal((await request('/api/auth/login/start', { body: { username: 'legacyuser' }, ip: `192.0.2.${30 + i}` })).status, 200);
   assert.equal((await request('/api/auth/login/start', { body: { username: 'legacyuser' }, ip: '192.0.2.39' })).status, 429);
+
+  // Every IP-scoped surface (auth, vault, connections) refuses a malformed
+  // client IP instead of sharing a bucket or skipping the limit. (Local wrangler
+  // injects a default CF-Connecting-IP, so an omitted header cannot be tested.)
+  const badIp = { 'CF-Connecting-IP': 'not-an-ip', origin: 'https://flaxia.app', 'Content-Type': 'application/json' };
+  const malformedIp = await fetch(`${base}/api/auth/login/start`, { method: 'POST', headers: badIp, body: JSON.stringify({ username: 'missing' }) });
+  assert.equal(malformedIp.status, 503);
+  assert.equal((await fetch(`${base}/api/vault/keys`, { headers: { 'CF-Connecting-IP': 'not-an-ip', origin: 'https://flaxia.app' } })).status, 503);
+  assert.equal((await fetch(`${base}/api/connections`, { headers: { 'CF-Connecting-IP': 'not-an-ip', origin: 'https://flaxia.app' } })).status, 503);
+  // Rejected requests must not consume a shared bucket.
+  assert.equal((await request('/api/auth/login/start', { body: { username: 'missing' }, ip: '192.0.2.99' })).status, 401);
+
   const deleteSalt = generateSalt();
   const deletePassword = 'delete integration password';
   const deleteVerifier = await computeVerifier(deletePassword, deleteSalt);

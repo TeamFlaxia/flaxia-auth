@@ -375,6 +375,41 @@ test('OAuth 2.0 / OpenID Connect provider', { timeout: 90000 }, async t => {
   assert.equal(reuse.status, 400);
   assert.equal((await reuse.json()).error, 'invalid_grant');
 
+  // Two refreshes racing with the same token: the conditional rotation must
+  // let exactly one through, and the loser must revoke the whole family
+  // (including the token the winner just received).
+  const raceAuth = await authorize({ state: 'refresh-race' });
+  assert.equal(raceAuth.response.status, 302);
+  const raceCode = redirectOf(raceAuth.response).searchParams.get('code');
+  const raceTokenResponse = await form('/oauth/token', {
+    grant_type: 'authorization_code',
+    code: raceCode,
+    redirect_uri: 'https://client.example/callback',
+    client_id: 'test-client',
+    client_secret: confidentialClient.client_secret,
+    code_verifier: raceAuth.verifier,
+  });
+  assert.equal(raceTokenResponse.status, 200);
+  const raceTokens = await raceTokenResponse.json();
+  const raceFields = {
+    grant_type: 'refresh_token',
+    refresh_token: raceTokens.refresh_token,
+    client_id: 'test-client',
+    client_secret: confidentialClient.client_secret,
+  };
+  const concurrent = await Promise.all([form('/oauth/token', raceFields), form('/oauth/token', raceFields)]);
+  assert.deepEqual(concurrent.map(response => response.status).sort(), [200, 400]);
+  const loser = concurrent.find(response => response.status === 400);
+  assert.equal((await loser.json()).error, 'invalid_grant');
+  const winnerTokens = await concurrent.find(response => response.status === 200).json();
+  assert.equal((await get('/oauth/userinfo', { Authorization: `Bearer ${winnerTokens.access_token}` })).status, 401);
+  const rotatedAfterFamilyRevoke = await form('/oauth/token', {
+    ...raceFields,
+    refresh_token: winnerTokens.refresh_token,
+  });
+  assert.equal(rotatedAfterFamilyRevoke.status, 400);
+  assert.equal((await rotatedAfterFamilyRevoke.json()).error, 'invalid_grant');
+
   // ── Public client (no secret, PKCE only) ──────────────────────────────────
   const publicAuth = await authorize({ clientId: 'public-client', redirectUri: 'http://localhost:3000/callback', scope: 'openid profile' });
   assert.equal(publicAuth.response.status, 302);

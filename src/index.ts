@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import type { Context } from 'hono';
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import { cors } from 'hono/cors';
@@ -9,6 +10,7 @@ import { handleVaultRequest, importVault, validateVaultRewrap } from './vault';
 import { createOAuthApp, createOAuthBridgeApp } from './oauth';
 import { handleComplete, handleDelete, handleExchange, handleList, handleStart, handleCallback } from './oauth/routes';
 import type { ConnectionContext } from './oauth/routes';
+import { rateLimit, trustedRequestIp } from './util';
 
 const app = new Hono<{ Bindings: Env }>();
 const bridge = new Hono<{ Bindings: Env }>();
@@ -31,18 +33,14 @@ type Handshake = { user_id: string; b_scalar: string; b_pub: string };
 type SrpProof = { challenge_id?: unknown; A?: unknown; M1?: unknown };
 type VaultRewrap = { salt: string; kdf_params: unknown; wrapped_vk: string; vk_version: number };
 
-async function rateLimit(db: D1Database, key: string, limit: number): Promise<boolean> {
-  const now = Math.floor(Date.now() / 1000);
-  const result = await db.prepare(`INSERT INTO auth_rate_limits (key, window_start, attempts) VALUES (?, ?, 1)
-    ON CONFLICT(key) DO UPDATE SET attempts = CASE WHEN window_start <= ? - 60 THEN 1 ELSE attempts + 1 END,
-    window_start = CASE WHEN window_start <= ? - 60 THEN ? ELSE window_start END RETURNING attempts`)
-    .bind(key, now, now, now, now).first<{ attempts: number }>();
-  return !result || result.attempts > limit;
-}
-
-function requestIp(c: { req: { header(name: string): string | undefined } }): string {
-  const value = c.req.header('CF-Connecting-IP') ?? 'unknown';
-  return value.length <= 64 && /^[0-9a-fA-F:.]+$/.test(value) ? value : 'invalid';
+// Every IP-scoped rate limit must use a validated client IP. An absent or
+// malformed IP would otherwise collapse unrelated callers into one bucket, so
+// refuse the request rather than guessing.
+async function ipRateLimit(c: Context<{ Bindings: Env }>, bucket: string, limit: number): Promise<Response | null> {
+  const ip = trustedRequestIp(c);
+  if (!ip) return c.json({ error: 'Authentication unavailable' }, 503);
+  if (await rateLimit(c.env.DB, `${bucket}:ip:${ip}`, limit)) return c.json({ error: 'Too many requests' }, 429);
+  return null;
 }
 
 async function verifyLegacyPassword(password: string, stored: string): Promise<boolean> {
@@ -720,9 +718,8 @@ app.use('/api/auth/*', bodyLimit({ maxSize: 4096, onError: c => c.json({ error: 
 app.use('/api/auth/*', async (c, next) => {
   c.header('Cache-Control', 'no-store');
   if (c.req.method !== 'GET' && !originAllowed(c.req.header('Origin'))) return c.json({ error: 'Invalid origin' }, 403);
-  const ip = c.req.header('CF-Connecting-IP');
-  if (!ip) return c.json({ error: 'Authentication unavailable' }, 503);
-  if (await rateLimit(c.env.DB, `${c.req.path}:ip:${ip}`, 20)) return c.json({ error: 'Too many requests' }, 429);
+  const limited = await ipRateLimit(c, c.req.path, 20);
+  if (limited) return limited;
   await next();
 });
 
@@ -734,10 +731,9 @@ app.use('/api/vault/*', bodyLimit({ maxSize: 300_000, onError: c => c.json({ err
 app.use('/api/vault/*', async (c, next) => {
   c.header('Cache-Control', 'no-store');
   if (c.req.method !== 'GET' && !originAllowed(c.req.header('Origin'))) return c.json({ error: 'Invalid origin' }, 403);
-  const ip = c.req.header('CF-Connecting-IP');
-  if (!ip) return c.json({ error: 'Authentication unavailable' }, 503);
   // Device polling is frequent; keep a ceiling without breaking pairing UX.
-  if (await rateLimit(c.env.DB, `${c.req.path}:ip:${ip}`, 120)) return c.json({ error: 'Too many requests' }, 429);
+  const limited = await ipRateLimit(c, c.req.path, 120);
+  if (limited) return limited;
   await next();
 });
 
@@ -818,7 +814,8 @@ app.post('/api/auth/login/legacy', async c => {
 });
 
 app.post('/api/auth/recovery/start', async c => {
-  if (await rateLimit(c.env.DB, `recovery-login:ip:${requestIp(c)}`, 10)) return c.json({ error: 'Too many requests' }, 429);
+  const loginLimited = await ipRateLimit(c, 'recovery-login', 10);
+  if (loginLimited) return loginLimited;
   let body: { username?: unknown; email?: unknown };
   try { body = await c.req.json(); } catch { return c.json({ error: 'Invalid request' }, 400); }
   const identifier = body && typeof body === 'object' && !Array.isArray(body) ? loginIdentifier(body) : null;
@@ -841,7 +838,8 @@ app.post('/api/auth/recovery/start', async c => {
 });
 
 app.post('/api/auth/recovery/verify', async c => {
-  if (await rateLimit(c.env.DB, `recovery-verify:ip:${requestIp(c)}`, 10)) return c.json({ error: 'Too many requests' }, 429);
+  const verifyLimited = await ipRateLimit(c, 'recovery-verify', 10);
+  if (verifyLimited) return verifyLimited;
   let body: { challenge_id?: unknown; A?: unknown; M1?: unknown };
   try { body = await c.req.json(); } catch { return c.json({ error: 'Invalid request' }, 400); }
   if (!body || typeof body.challenge_id !== 'string' || body.challenge_id.length > 64 || typeof body.A !== 'string' || body.A.length > 400 || typeof body.M1 !== 'string' || body.M1.length > 64) return c.json({ error: 'Invalid request' }, 400);
@@ -1022,6 +1020,14 @@ app.post('/api/auth/upgrade-srp', async c => {
     c.env.DB.prepare(`DELETE FROM flaxia_legacy_fingerprints WHERE user_id = ?
       AND EXISTS (SELECT 1 FROM users WHERE id = ? AND srp_salt = ? AND srp_verifier = ?)`)
       .bind(user.id, user.id, salt, verifier),
+    // A password change invalidates every other session (and, by FK cascade,
+    // the OAuth tokens bound to them), just like recovery and Flaxia changes.
+    // Keep the current session; guard on the applied verifier/vault version so
+    // a stale or conflicting update cannot log other devices out.
+    c.env.DB.prepare(`DELETE FROM sessions WHERE user_id = ? AND id != ?
+      AND EXISTS (SELECT 1 FROM users WHERE id = ? AND srp_salt = ? AND srp_verifier = ?)
+      AND (? = 0 OR EXISTS (SELECT 1 FROM vault_keys WHERE user_id = ? AND vk_version = ?))`)
+      .bind(user.id, session, user.id, salt, verifier, rewrap ? 1 : 0, user.id, (rewrap?.vk_version ?? 0) + 1),
   );
   const updated = await c.env.DB.batch(statements);
   if (!updated[0].meta.changes || (rewrap && !updated[1].meta.changes)) {
@@ -1046,9 +1052,8 @@ app.use('/api/connections/*', bodyLimit({ maxSize: 64 * 1024, onError: c => c.js
 app.use('/api/connections/*', async (c, next) => {
   c.header('Cache-Control', 'no-store');
   if (c.req.method !== 'GET' && !originAllowed(c.req.header('Origin'))) return c.json({ error: 'Invalid origin' }, 403);
-  const ip = c.req.header('CF-Connecting-IP');
-  if (!ip) return c.json({ error: 'Authentication unavailable' }, 503);
-  if (await rateLimit(c.env.DB, `${c.req.path}:ip:${ip}`, 60)) return c.json({ error: 'Too many requests' }, 429);
+  const limited = await ipRateLimit(c, c.req.path, 60);
+  if (limited) return limited;
   await next();
 });
 
@@ -1086,7 +1091,11 @@ export default {
   fetch: app.fetch,
   async scheduled(_event: ScheduledEvent, env: Env): Promise<void> {
     const now = new Date().toISOString();
+    const nowSeconds = Math.floor(Date.now() / 1000);
     await env.DB.batch([
+      // Rate-limit keys are keyed by IP and path; prune stale windows so they
+      // do not grow without bound. An hour is far beyond the 60s window.
+      env.DB.prepare('DELETE FROM auth_rate_limits WHERE window_start <= ?').bind(nowSeconds - 3600),
       env.DB.prepare('DELETE FROM flaxia_authorization_codes WHERE expires_at <= ?').bind(now),
       env.DB.prepare('DELETE FROM flaxia_legacy_fingerprints WHERE expires_at <= ?').bind(now),
       env.DB.prepare('DELETE FROM flaxia_deletion_cancellations WHERE expires_at <= ?').bind(now),

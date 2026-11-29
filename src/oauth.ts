@@ -118,7 +118,13 @@ async function authenticateClient(db: D1Database, clientId: string, clientSecret
   return client;
 }
 
-async function issueTokens(env: Env, db: D1Database, client: OAuthClient, user: User, sessionId: string, scope: string, nonce: string | null, withRefresh: boolean): Promise<IssuedTokens> {
+// When a refresh token is rotated, the new tokens are persisted in the same
+// batch as the revocation. The guard makes the INSERTs conditional on that
+// revocation having taken effect, so a losing concurrent rotation cannot leave
+// a usable token behind even if a family revocation lands in between.
+type RotationClaim = { tokenHash: string; revokedAt: string };
+
+async function prepareTokens(env: Env, db: D1Database, client: OAuthClient, user: User, sessionId: string, scope: string, nonce: string | null, withRefresh: boolean, rotation?: RotationClaim): Promise<{ tokens: IssuedTokens; statements: D1PreparedStatement[] }> {
   const scopes = scope.split(' ').filter(Boolean);
   // Sign before persisting anything: a signing failure must not leave
   // unusable tokens behind.
@@ -142,25 +148,42 @@ async function issueTokens(env: Env, db: D1Database, client: OAuthClient, user: 
     refreshToken = random();
     refreshHash = await sha256url(refreshToken);
   }
+  const guard = rotation
+    ? ' WHERE EXISTS (SELECT 1 FROM oauth_refresh_tokens WHERE token_hash = ? AND revoked_at = ?)'
+    : '';
+  const guardBinds = rotation ? [rotation.tokenHash, rotation.revokedAt] : [];
+  const accessColumns = 'token_hash, client_id, user_id, session_id, scope, refresh_token_hash, expires_at';
+  const accessValues = [accessHash, client.client_id, user.id, sessionId, scope, refreshHash, expiry(ACCESS_TOKEN_TTL_SECONDS * 1000)];
   const statements = [
-    db.prepare('INSERT INTO oauth_access_tokens (token_hash, client_id, user_id, session_id, scope, refresh_token_hash, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .bind(accessHash, client.client_id, user.id, sessionId, scope, refreshHash, expiry(ACCESS_TOKEN_TTL_SECONDS * 1000)),
+    rotation
+      ? db.prepare(`INSERT INTO oauth_access_tokens (${accessColumns}) SELECT ?, ?, ?, ?, ?, ?, ?${guard}`).bind(...accessValues, ...guardBinds)
+      : db.prepare(`INSERT INTO oauth_access_tokens (${accessColumns}) VALUES (?, ?, ?, ?, ?, ?, ?)`).bind(...accessValues),
   ];
   if (refreshHash) {
+    const refreshValues = [refreshHash, client.client_id, user.id, sessionId, scope, expiry(REFRESH_TOKEN_TTL_SECONDS * 1000)];
     statements.push(
-      db.prepare('INSERT INTO oauth_refresh_tokens (token_hash, client_id, user_id, session_id, scope, expires_at) VALUES (?, ?, ?, ?, ?, ?)')
-        .bind(refreshHash, client.client_id, user.id, sessionId, scope, expiry(REFRESH_TOKEN_TTL_SECONDS * 1000)),
+      rotation
+        ? db.prepare(`INSERT INTO oauth_refresh_tokens (token_hash, client_id, user_id, session_id, scope, expires_at) SELECT ?, ?, ?, ?, ?, ?${guard}`).bind(...refreshValues, ...guardBinds)
+        : db.prepare('INSERT INTO oauth_refresh_tokens (token_hash, client_id, user_id, session_id, scope, expires_at) VALUES (?, ?, ?, ?, ?, ?)').bind(...refreshValues),
     );
   }
-  await db.batch(statements);
   return {
-    access_token: accessToken,
-    token_type: 'Bearer',
-    ...(refreshToken ? { refresh_token: refreshToken } : {}),
-    ...(idToken ? { id_token: idToken } : {}),
-    expires_in: ACCESS_TOKEN_TTL_SECONDS,
-    scope,
+    tokens: {
+      access_token: accessToken,
+      token_type: 'Bearer',
+      ...(refreshToken ? { refresh_token: refreshToken } : {}),
+      ...(idToken ? { id_token: idToken } : {}),
+      expires_in: ACCESS_TOKEN_TTL_SECONDS,
+      scope,
+    },
+    statements,
   };
+}
+
+async function issueTokens(env: Env, db: D1Database, client: OAuthClient, user: User, sessionId: string, scope: string, nonce: string | null, withRefresh: boolean): Promise<IssuedTokens> {
+  const { tokens, statements } = await prepareTokens(env, db, client, user, sessionId, scope, nonce, withRefresh);
+  await db.batch(statements);
+  return tokens;
 }
 
 async function revokeFamily(db: D1Database, clientId: string, userId: string, sessionId: string): Promise<void> {
@@ -523,14 +546,25 @@ export function createOAuthApp(): Hono<{ Bindings: Env }> {
       const session = await c.env.DB.prepare('SELECT id FROM sessions WHERE id = ? AND user_id = ? AND expires_at > ?').bind(stored.session_id, stored.user_id, now).first<{ id: string }>();
       if (!user || user.frozen_at || !session) return invalidGrant();
       // Rotate: the presented refresh token and its access tokens stop working.
-      await c.env.DB.batch([
+      // The conditional UPDATE is the atomic claim: if a concurrent request
+      // already rotated this token between our SELECT and here, it changes no
+      // rows. Treat that as reuse and revoke the whole family, exactly like the
+      // authorization-code single-use check above. New tokens are written in
+      // the same batch, guarded on that claim, so no usable token can be
+      // issued after a competing reuse detection revokes the family.
+      const prepared = await prepareTokens(c.env, c.env.DB, client, user, session.id, scope, null, true, { tokenHash, revokedAt: now });
+      const rotation = await c.env.DB.batch([
         c.env.DB.prepare('UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL').bind(now, tokenHash),
         c.env.DB.prepare('UPDATE oauth_access_tokens SET revoked_at = ? WHERE refresh_token_hash = ? AND revoked_at IS NULL').bind(now, tokenHash),
+        ...prepared.statements,
       ]);
-      const tokens = await issueTokens(c.env, c.env.DB, client, user, session.id, scope, null, true);
+      if (rotation[0].meta.changes !== 1) {
+        await revokeFamily(c.env.DB, client.client_id, stored.user_id, stored.session_id);
+        return invalidGrant();
+      }
       c.header('Cache-Control', 'no-store');
       c.header('Pragma', 'no-cache');
-      return c.json(tokens);
+      return c.json(prepared.tokens);
     }
 
     return jsonError(c, 400, 'unsupported_grant_type', 'only authorization_code and refresh_token are supported');

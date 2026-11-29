@@ -1,7 +1,10 @@
 -- OAuth 2.0 / OpenID Connect provider.
--- Codes, tokens and client secrets are stored as hashes only. The signing key
--- is generated on first use; the private JWK lives in D1 (encrypted at rest
--- by Cloudflare) and is never exposed through the JWKS endpoint.
+-- Codes, tokens and client secrets are stored as hashes only. Signing keys are
+-- preferably read from the OIDC_SIGNING_KEYS Worker secret; this table then
+-- holds only kid + public JWK for JWKS and revocation. The private_jwk column
+-- is retained for the legacy fallback (and is never exposed through JWKS).
+-- Clear private_jwk after provisioning the secret; see the migration notes in
+-- docs/auth-migration-security-review.md.
 
 CREATE TABLE oauth_clients (
   client_id TEXT PRIMARY KEY NOT NULL,

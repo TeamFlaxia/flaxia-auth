@@ -169,7 +169,9 @@ ID トークンは RS256 の JWT です。`GET /oauth/jwks` の公開鍵で検�
 
 ## 署名鍵
 
-署名鍵は最初の ID トークン発行時に自動生成され、D1 に保存されます。`POST /api/flaxia/oauth/keys/rotate` で新しい鍵を発行すると、以降の ID トークンは新しい鍵で署名されます。旧鍵は `POST /api/flaxia/oauth/keys/revoke` で JWKS から取り除くまで残ります。
+署名秘密鍵は `OIDC_SIGNING_KEYS` Worker secret（kid → RSA 秘密 JWK の JSON、`active_kid` で現行键を指定）から読み込みます。D1 には kid と公開 JWK のみを保存し、JWKS は公開鍵だけを返します。secret が未設定の場合は従来の D1 保存経路へフォールバックし、警告ログを出します（後方互換用）。
+
+secret 利用時のローテーションは `keys` に新しい鍵を追加して `active_kid` を差し替え、`wrangler secret put OIDC_SIGNING_KEYS` を再実行します。旧鍵は `POST /api/flaxia/oauth/keys/revoke` で JWKS から取り除くまで残ります。secret 未設定時は `POST /api/flaxia/oauth/keys/rotate` で新しい鍵を発行できます（secret 設定時は 409 を返します）。移行手順は [auth-migration-security-review.md](auth-migration-security-review.md) を参照してください。
 
 ## セキュリティ
 
@@ -180,7 +182,7 @@ ID トークンは RS256 の JWT です。`GET /oauth/jwks` の公開鍵で検�
 - トークンは Auth セッションに紐付き、ログアウト・削除で失効します。
 - リフレッシュトークンはローテーションし、再使用を検知した場合はファミリーを失効します。
 - 認可・トークン・UserInfo には IP ごとのレート制限を適用します。
-- 署名秘密鍵は D1 に保存します。D1 は Cloudflare により保存時に暗号化されますが、DB への読み取りアクセスを持つ者による署名が可能になる点に注意してください。
+- 署名秘密鍵は Worker secret に保存し、D1 には公開鍵のみを置きます。secret 未設定時のフォールバックや移行前は D1 に秘密鍵が残るため、DB 読み取りアクセスを制限し、移行手順に従って `private_jwk` を無効化してください。
 - 同意画面は毎回表示し、同意の記憶は行いません。`request_id` は256bitランダムで、Authセッションとクライアントに束縛し、一度だけ消費します。
 - 同意画面のPOSTは同一オリジンからのみ受け付けます。
 

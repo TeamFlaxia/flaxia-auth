@@ -2,8 +2,10 @@
 //
 // The authorization server is Flaxia Auth itself. Relying parties register
 // through the trusted Flaxia service binding, then use the standard
-// authorization-code + PKCE flow. ID tokens are RS256 JWTs; the signing key is
-// generated on first use and stored in D1 (Cloudflare encrypts D1 at rest).
+// authorization-code + PKCE flow. ID tokens are RS256 JWTs. The signing key is
+// read from the OIDC_SIGNING_KEYS Worker secret when configured; D1 keeps only
+// kid + public JWK there. Environments without the secret fall back to the
+// original D1-stored private JWK (with a warning) for backwards compatibility.
 //
 // Scope of this implementation:
 //   - authorization_code (PKCE S256 required for every client)
@@ -20,6 +22,7 @@ import { cookieName, sessionUser, User } from './session';
 import { constantTimeEqual, expiry, random, rateLimit, sha256url, trustedRequestIp } from './util';
 import { corsAnyOrigin, corsRegisteredOrigins } from './oauth/cors';
 import { detectConsentLanguage, renderConsentPage } from './oauth/consent';
+import { publishedSigningKeys, signingKey } from './oauth/signing.ts';
 
 const ISSUER = 'https://auth.flaxia.app';
 const ACCESS_TOKEN_TTL_SECONDS = 3600;
@@ -115,41 +118,13 @@ async function authenticateClient(db: D1Database, clientId: string, clientSecret
   return client;
 }
 
-async function importSigningKey(privateJwk: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey('jwk', JSON.parse(privateJwk) as JsonWebKey, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
-}
-
-async function signingKey(db: D1Database): Promise<{ kid: string; key: CryptoKey }> {
-  const active = await db.prepare('SELECT kid, private_jwk FROM oauth_signing_keys WHERE revoked_at IS NULL ORDER BY created_at DESC LIMIT 1').first<{ kid: string; private_jwk: string }>();
-  if (active) return { kid: active.kid, key: await importSigningKey(active.private_jwk) };
-  const pair = await crypto.subtle.generateKey(
-    { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
-    true,
-    ['sign', 'verify'],
-  ) as CryptoKeyPair;
-  const publicJwk = await crypto.subtle.exportKey('jwk', pair.publicKey) as JsonWebKey;
-  const privateJwk = await crypto.subtle.exportKey('jwk', pair.privateKey) as JsonWebKey;
-  const kid = await sha256url(JSON.stringify(publicJwk));
-  await db.prepare('INSERT OR IGNORE INTO oauth_signing_keys (kid, public_jwk, private_jwk, created_at) VALUES (?, ?, ?, ?)')
-    .bind(kid, JSON.stringify(publicJwk), JSON.stringify(privateJwk), new Date().toISOString()).run();
-
-  // Two requests may generate a key at the same time. `INSERT OR IGNORE`
-  // leaves the first row in place, so sign with the key that is actually
-  // published instead of the losing in-memory pair. Otherwise the ID token
-  // names a `kid` that JWKS does not contain.
-  const stored = await db.prepare('SELECT kid, private_jwk FROM oauth_signing_keys WHERE kid = ?')
-    .bind(kid).first<{ kid: string; private_jwk: string }>();
-  if (!stored) throw new Error('OAuth signing key could not be initialized');
-  return { kid: stored.kid, key: await importSigningKey(stored.private_jwk) };
-}
-
-async function issueTokens(db: D1Database, client: OAuthClient, user: User, sessionId: string, scope: string, nonce: string | null, withRefresh: boolean): Promise<IssuedTokens> {
+async function issueTokens(env: Env, db: D1Database, client: OAuthClient, user: User, sessionId: string, scope: string, nonce: string | null, withRefresh: boolean): Promise<IssuedTokens> {
   const scopes = scope.split(' ').filter(Boolean);
   // Sign before persisting anything: a signing failure must not leave
   // unusable tokens behind.
   let idToken: string | null = null;
   if (scopes.includes('openid')) {
-    const { kid, key } = await signingKey(db);
+    const { kid, key } = await signingKey(env, db);
     const now = Math.floor(Date.now() / 1000);
     const header = { alg: 'RS256', typ: 'JWT', kid };
     const payload: Record<string, unknown> = { iss: ISSUER, sub: user.id, aud: client.client_id, iat: now, exp: now + ACCESS_TOKEN_TTL_SECONDS };
@@ -260,9 +235,11 @@ export function createOAuthApp(): Hono<{ Bindings: Env }> {
   oauth.get('/.well-known/oauth-authorization-server', discoveryHandler);
 
   oauth.get('/oauth/jwks', async c => {
-    const keys = await c.env.DB.prepare('SELECT kid, public_jwk FROM oauth_signing_keys WHERE revoked_at IS NULL ORDER BY created_at DESC').all<{ kid: string; public_jwk: string }>();
+    // Public keys only: D1 rows are stripped of private JWK fields and the
+    // secret's public halves are derived from the private JWK, never copied.
+    const keys = await publishedSigningKeys(c.env, c.env.DB);
     c.header('Cache-Control', 'public, max-age=3600');
-    return c.json({ keys: keys.results.map(row => ({ ...JSON.parse(row.public_jwk) as Record<string, unknown>, use: 'sig', alg: 'RS256', kid: row.kid })) });
+    return c.json({ keys: keys.map(row => ({ ...row.jwk, use: 'sig', alg: 'RS256', kid: row.kid })) });
   });
 
   oauth.get('/oauth/authorize', async c => {
@@ -519,7 +496,7 @@ export function createOAuthApp(): Hono<{ Bindings: Env }> {
       const user = await c.env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(stored.user_id).first<User>();
       const session = await c.env.DB.prepare('SELECT id FROM sessions WHERE id = ? AND user_id = ? AND expires_at > ?').bind(stored.session_id, stored.user_id, now).first<{ id: string }>();
       if (!user || user.frozen_at || !session) return invalidGrant();
-      const tokens = await issueTokens(c.env.DB, client, user, session.id, stored.scope, stored.nonce, stored.scope.split(' ').includes('offline_access'));
+      const tokens = await issueTokens(c.env, c.env.DB, client, user, session.id, stored.scope, stored.nonce, stored.scope.split(' ').includes('offline_access'));
       c.header('Cache-Control', 'no-store');
       c.header('Pragma', 'no-cache');
       return c.json(tokens);
@@ -550,7 +527,7 @@ export function createOAuthApp(): Hono<{ Bindings: Env }> {
         c.env.DB.prepare('UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL').bind(now, tokenHash),
         c.env.DB.prepare('UPDATE oauth_access_tokens SET revoked_at = ? WHERE refresh_token_hash = ? AND revoked_at IS NULL').bind(now, tokenHash),
       ]);
-      const tokens = await issueTokens(c.env.DB, client, user, session.id, scope, null, true);
+      const tokens = await issueTokens(c.env, c.env.DB, client, user, session.id, scope, null, true);
       c.header('Cache-Control', 'no-store');
       c.header('Pragma', 'no-cache');
       return c.json(tokens);
@@ -718,6 +695,13 @@ export function createOAuthBridgeApp(): Hono<{ Bindings: Env }> {
 
   admin.post('/api/flaxia/oauth/keys/rotate', bodyLimit({ maxSize: 512 }), async c => {
     c.header('Cache-Control', 'no-store');
+    // A D1-generated key cannot become the active signer while the secret is
+    // configured. Refuse instead of silently returning a kid that will never
+    // be used: rotate by adding a key to OIDC_SIGNING_KEYS and setting
+    // `active_kid` (see docs/oauth-oidc.md).
+    if (typeof c.env.OIDC_SIGNING_KEYS === 'string' && c.env.OIDC_SIGNING_KEYS.trim()) {
+      return c.json({ error: 'Signing keys are managed by OIDC_SIGNING_KEYS; rotate the Worker secret instead' }, 409);
+    }
     const pair = await crypto.subtle.generateKey(
       { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
       true,

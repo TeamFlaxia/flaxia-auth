@@ -135,6 +135,24 @@ test('oidc-smoke fails when discovery returns an error', async t => {
   assert.match(result.stderr, /FAIL: discovery HTTP 500/);
 });
 
+test('oidc-smoke logs edge diagnostics when a request is blocked', async t => {
+  const base = await startServer(t, () => (req, res) => {
+    res.statusCode = 403;
+    res.setHeader('cf-ray', 'abc123-NRT');
+    res.setHeader('cf-mitigated', 'challenge');
+    res.setHeader('server', 'cloudflare');
+    res.setHeader('content-type', 'text/html');
+    res.end('<html>Access denied by Cloudflare</html>');
+  });
+  const result = await runSmoke(base);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /FAIL: discovery HTTP 403/);
+  assert.match(result.stderr, /cf-ray=abc123-NRT/);
+  assert.match(result.stderr, /cf-mitigated=challenge/);
+  assert.match(result.stderr, /server=cloudflare/);
+  assert.match(result.stderr, /Access denied by Cloudflare/);
+});
+
 test('oidc-smoke skips signature verification when no ID_TOKEN is provided', async t => {
   const key = await newKey();
   const base = await startServer(t, base => oidcHandler(base, { keys: [key.publicJwk] }));

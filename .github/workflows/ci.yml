@@ -57,26 +57,3 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-
-  # Non-blocking by design: the previous public OIDC probe was blocked by
-  # Cloudflare Bot Management regardless of User-Agent and was removed in
-  # commit 4d8e792. Keep this best-effort so a runner-side 403 cannot fail
-  # an otherwise healthy deploy.
-  oidc-smoke:
-    needs: deploy
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-      - run: npm ci
-      - name: Verify production OIDC discovery and JWKS
-        run: |
-          set -euo pipefail
-          retry() { local n=0; until "$@"; do n=$((n+1)); if [ "$n" -ge 3 ]; then return 1; fi; echo "retrying in 10s ($n/3): $*"; sleep 10; done; }
-          retry npm run oidc:verify

@@ -8,7 +8,7 @@ const PRIVATE_FIELDS = ['d', 'p', 'q', 'dp', 'dq', 'qi', 'k'];
 
 // Browser-like User-Agent from the original one-off probe. A public probe
 // from a CI runner was blocked by Cloudflare Bot Management regardless of
-// User-Agent (commit 4d8e792), hence the best-effort CI job.
+// User-Agent (commit 4d8e792), so this is a local/manual tool, not a CI job.
 const USER_AGENT = 'Mozilla/5.0 (compatible; flaxia-oidc-smoke/1.0)';
 const HEADERS = { 'user-agent': USER_AGENT, accept: 'application/json' };
 
@@ -21,6 +21,14 @@ function decodeJson(segment) {
   return JSON.parse(Buffer.from(segment, 'base64url').toString('utf8'));
 }
 
+// Diagnostics for edge-side blocks (e.g. Cloudflare 403): the response body
+// is consumed here, so only call this on a path that is already failing.
+function describeResponse(response, body) {
+  const headers = response.headers;
+  const snippet = (body ?? '').slice(0, 200).replace(/\s+/g, ' ');
+  return `cf-ray=${headers.get('cf-ray') ?? '-'} cf-mitigated=${headers.get('cf-mitigated') ?? '-'} server=${headers.get('server') ?? '-'} body="${snippet}"`;
+}
+
 async function getJson(url, label) {
   let response;
   try {
@@ -28,11 +36,16 @@ async function getJson(url, label) {
   } catch (error) {
     fail(`${label} request failed: ${error?.message ?? error}`);
   }
-  if (!response.ok) fail(`${label} HTTP ${response.status}`);
+  if (!response.ok) {
+    const body = await response.text().catch(() => '');
+    fail(`${label} HTTP ${response.status} (${describeResponse(response, body)})`);
+  }
+  let body = '';
   try {
-    return await response.json();
+    body = await response.text();
+    return JSON.parse(body);
   } catch (error) {
-    fail(`${label} returned invalid JSON: ${error?.message ?? error}`);
+    fail(`${label} returned invalid JSON: ${error?.message ?? error} (${describeResponse(response, body)})`);
   }
 }
 

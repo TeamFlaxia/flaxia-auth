@@ -133,6 +133,24 @@ OAuth 2.0 / OpenID Connect のエンドポイントは `/oauth/*` と `/.well-kn
 | GET | `/oauth/userinfo` | UserInfo |
 | POST | `/oauth/revoke` | トークン失効 |
 
+クライアント登録・管理は信頼済みの Flaxia Service Binding からのみ利用できます（公開の動的クライアント登録は未提供）。
+
+| Method | Path | 用途 |
+| --- | --- | --- |
+| POST | `/api/flaxia/oauth/clients` | クライアント登録。`allowed_claims` と `claims_supported` を返す |
+| POST | `/api/flaxia/oauth/clients/claims` | `{ "client_id", "allowed_claims" }` で許可クレームを更新 |
+| POST | `/api/flaxia/oauth/clients/revoke` | `{ "client_id" }` でクライアントと関連トークンを失効 |
+
+`allowed_claims` は UserInfo と同意画面の開示に使う allowlist で、指定できるのは `preferred_username` / `name` / `email` / `email_verified` のみです。省略時は `[]`（fail-closed、`sub` のみ）、未知のクレームは400、重複は除去、最大16件です。`sub` は暗黙に常に利用でき、指定しても無視されます。既存クライアントは移行で従来互換の `["preferred_username", "name", "email", "email_verified"]` に backfill されています。スコープ `profile` / `email` が主ゲートで、allowlist は上限です（権限は拡張しません）。登録・更新レスポンスには `allowed_claims` と、暗黙の `sub` を除いたクライアント固有の `claims_supported` が並びます。ディスカバリの `claims_supported` は OP 全体の固定リストです。更新先のクライアントが見つからない場合は404です。
+
+```json
+{
+  "client_id": "optional-custom-id",
+  "allowed_claims": ["preferred_username", "email"],
+  "claims_supported": ["preferred_username", "email"]
+}
+```
+
 詳細は [oauth-oidc.md](oauth-oidc.md) を参照してください。
 
 ## 制限と旧方式

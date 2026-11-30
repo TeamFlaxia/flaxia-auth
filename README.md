@@ -14,7 +14,7 @@ Flaxia向けの認証サービスです。Cloudflare Workers、Hono、TypeScript
 - Authが管理するPersonal Vault（暗号化された鍵、アイテム、端末ペアリング）
 - 外部サービスへのOAuth接続（トークンはブラウザが保持し、Authは暗号文のみ保存）
 - FlaxiaとのService Binding連携（プロビジョニング、セッション交換、グラント失効、パスワード・メール変更、凍結、削除）
-- OAuth 2.0 / OpenID Connect プロバイダー（認可コード + PKCE、IDトークン、UserInfo、リフレッシュトークン、失効、ディスカバリ、JWKS）
+- OAuth 2.0 / OpenID Connect プロバイダー（認可コード + PKCE、最小構成のIDトークン、クライアントごとのクレーム allowlist 付きUserInfo、リフレッシュトークン、失効、ディスカバリ、JWKS）
 - 期限切れのセッション、認可コード、レガシーフィンガープリント、削除キャンセル、メール変更記録、Vault端末ペアリング、OAuthコード・トークン・接続トランザクションの毎時クリーンアップ
 
 WebAuthn / パスキー、SDKは未実装です。
@@ -116,11 +116,11 @@ OAuth 2.0 / OpenID Connect のエンドポイントは `/oauth/*` と `/.well-kn
 | GET | `/oauth/userinfo` | UserInfo |
 | POST | `/oauth/revoke` | トークン失効（RFC 7009） |
 
-OAuthクライアントの登録・失効と署名鍵のローテーションは、信頼済みの `FlaxiaBridge` Service Binding（`/api/flaxia/oauth/*`）から行います。
+OAuthクライアントの登録・失効、許可クレーム（`allowed_claims`）の更新と署名鍵のローテーションは、信頼済みの `FlaxiaBridge` Service Binding（`/api/flaxia/oauth/*`）から行います。新規クライアントの allowlist は既定で `[]`（`sub` のみ）で、UserInfo と同意画面の開示内容に適用されます。スコープ `profile` / `email` が主ゲートで、allowlist はその上限です。IDトークンは最小構成のままです。
 
 Flaxiaからの信頼済みリクエストは、公開ルートではなく `FlaxiaBridge` のService Bindingで受けます。プロビジョニング、セッション交換、グラント失効、認証情報・メール変更、復旧コード登録、削除、凍結などのエンドポイントは `/api/flaxia/*` にあります。Vaultも `/api/flaxia/vault` で同じ保存領域へ委譲でき、Flaxia D1にラップ済み鍵を置く必要はありません。移行前にFlaxia D1へ保存されたVault行は `POST /api/flaxia/vault/import` で一度だけコピーでき、同じ封筒の再送は冪等、異なる封筒は409で拒否します。
 
-SRPの計算と主要な認証フローは[docs/api.md](docs/api.md)、OAuth / OIDC のフロー・クレーム・セキュリティは[docs/oauth-oidc.md](docs/oauth-oidc.md)を参照してください。
+SRPの計算と主要な認証フローは[docs/api.md](docs/api.md)、OAuth / OIDC のフロー・クレーム・クライアントごとのクレーム制御・セキュリティは[docs/oauth-oidc.md](docs/oauth-oidc.md)を参照してください。
 
 ## セキュリティと移行
 

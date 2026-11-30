@@ -17,18 +17,26 @@ const MIGRATIONS = [
   '0011_deletion_cancellations.sql',
   '0012_email_change_receipts.sql',
   '0013_recovery_factors.sql',
+  '0014_oauth.sql',
   '0014_vault.sql',
   '0015_oauth_connections.sql',
   '0016_oauth_transaction_stages.sql',
+  '0017_oauth_authorization_requests.sql',
+  '0018_oauth_client_claims.sql',
 ];
 
-function migrated() {
+function migratedThrough(last: string | null = null) {
   const db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys = ON');
   for (const name of MIGRATIONS) {
     db.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
+    if (name === last) break;
   }
   return db;
+}
+
+function migrated() {
+  return migratedThrough();
 }
 
 test('the OAuth migration creates the connection and transaction tables', () => {
@@ -132,6 +140,37 @@ test('a transaction row cannot be consumed twice', () => {
   );
   assert.equal(consume.run('tx_1', '2026-11-12T00:00:00.000Z').changes, 1);
   assert.equal(consume.run('tx_1', '2026-11-12T00:00:00.000Z').changes, 0);
+  db.close();
+});
+
+test('new OAuth clients default to an empty UserInfo claim allowlist', () => {
+  const db = migrated();
+  const columns = db
+    .prepare('PRAGMA table_info(oauth_clients)')
+    .all()
+    .map((row: { name: string }) => row.name);
+  assert.ok(columns.includes('allowed_claims'));
+  db.exec("INSERT INTO oauth_clients (client_id, redirect_uris) VALUES ('new-client', '[]')");
+  assert.equal(
+    db.prepare('SELECT allowed_claims FROM oauth_clients WHERE client_id = ?').get('new-client').allowed_claims,
+    '[]',
+  );
+  db.close();
+});
+
+test('the claims migration backfills existing clients but not new ones', () => {
+  const db = migratedThrough('0017_oauth_authorization_requests.sql');
+  db.exec("INSERT INTO oauth_clients (client_id, redirect_uris) VALUES ('legacy-client', '[]')");
+  db.exec(readFileSync(new URL('../migrations/0018_oauth_client_claims.sql', import.meta.url), 'utf8'));
+  assert.equal(
+    db.prepare('SELECT allowed_claims FROM oauth_clients WHERE client_id = ?').get('legacy-client').allowed_claims,
+    '["preferred_username","name","email","email_verified"]',
+  );
+  db.exec("INSERT INTO oauth_clients (client_id, redirect_uris) VALUES ('new-client', '[]')");
+  assert.equal(
+    db.prepare('SELECT allowed_claims FROM oauth_clients WHERE client_id = ?').get('new-client').allowed_claims,
+    '[]',
+  );
   db.close();
 });
 

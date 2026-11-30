@@ -22,6 +22,7 @@ import { cookieName, sessionUser, User } from './session';
 import { constantTimeEqual, expiry, random, rateLimit, sha256url, trustedRequestIp } from './util';
 import { corsAnyOrigin, corsRegisteredOrigins } from './oauth/cors';
 import { detectConsentLanguage, renderConsentPage } from './oauth/consent';
+import { InvalidClaimsError, parseAllowedClaims, userInfoClaimsFor } from './oauth/claims.ts';
 import { publishedSigningKeys, signingKey } from './oauth/signing.ts';
 
 const ISSUER = 'https://auth.flaxia.app';
@@ -37,6 +38,7 @@ type OAuthClient = {
   client_name: string;
   redirect_uris: string;
   allowed_scopes: string;
+  allowed_claims: string;
   is_confidential: number;
   pkce_required: number;
   grant_types: string;
@@ -243,7 +245,13 @@ export function createOAuthApp(): Hono<{ Bindings: Env }> {
     id_token_signing_alg_values_supported: ['RS256'],
     id_token_encryption_alg_values_supported: [],
     userinfo_signing_alg_values_supported: [],
+    // Global metadata: the claims this OP can issue in principle. The subset
+    // actually disclosed to a relying party is per-client and is returned by
+    // the registration/update endpoints as `claims_supported` (the ID token
+    // itself stays minimal: iss/sub/aud/iat/exp/nonce).
     claims_supported: ['sub', 'iss', 'aud', 'exp', 'iat', 'nonce', 'preferred_username', 'name', 'email', 'email_verified'],
+    // We do not honour per-request `claims`; the client allowlist is the only
+    // configurable upper bound on UserInfo disclosures.
     claims_parameter_supported: false,
     request_parameter_supported: false,
     request_uri_parameter_supported: false,
@@ -348,6 +356,9 @@ export function createOAuthApp(): Hono<{ Bindings: Env }> {
       ).run();
 
     const language = detectConsentLanguage(query.get('lang'), c.req.header('Accept-Language'));
+    // The consent page lists the UserInfo claims this client will actually
+    // receive, not just the scope names.
+    const disclosedClaims = Object.keys(userInfoClaimsFor(user, scopes, client.allowed_claims));
     c.header('Cache-Control', 'no-store');
     c.header('X-Frame-Options', 'DENY');
     c.header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
@@ -358,6 +369,7 @@ export function createOAuthApp(): Hono<{ Bindings: Env }> {
       clientId: client.client_id,
       redirectUri,
       scopes,
+      claims: disclosedClaims,
       username: user.username,
       displayName: user.display_name,
       requestId,
@@ -600,16 +612,11 @@ export function createOAuthApp(): Hono<{ Bindings: Env }> {
     }
     const scopes = row.scope.split(' ');
     if (!scopes.includes('openid')) return jsonError(c, 403, 'insufficient_scope', 'openid scope is required');
-    const claims: Record<string, unknown> = { sub: row.user_id };
-    if (scopes.includes('profile')) {
-      claims.preferred_username = row.username;
-      claims.name = row.display_name;
-    }
-    // Email is not verified by this service, so never claim email_verified=true.
-    if (scopes.includes('email') && row.email) {
-      claims.email = row.email;
-      claims.email_verified = false;
-    }
+    const claims = userInfoClaimsFor(
+      { id: row.user_id, username: row.username, display_name: row.display_name, email: row.email },
+      scopes,
+      client.allowed_claims,
+    );
     c.header('Cache-Control', 'no-store');
     return c.json(claims);
   };
@@ -691,13 +698,21 @@ export function createOAuthBridgeApp(): Hono<{ Bindings: Env }> {
         body.grant_types.every(grant => typeof grant === 'string' && SUPPORTED_GRANT_TYPES.includes(grant))
       ? body.grant_types
       : SUPPORTED_GRANT_TYPES;
+    // Fail closed: a new client gets only `sub` until claims are explicitly
+    // allowed. `sub` itself is implicit and therefore not stored in the list.
+    let allowedClaims: string[];
+    try {
+      allowedClaims = body.allowed_claims === undefined ? [] : parseAllowedClaims(body.allowed_claims);
+    } catch (error) {
+      return c.json({ error: error instanceof InvalidClaimsError ? error.message : 'Invalid allowed_claims' }, 400);
+    }
     const secret = confidential ? random() : null;
     const secretHash = secret ? await sha256url(secret) : null;
     try {
       const result = await c.env.DB.prepare(`INSERT INTO oauth_clients
-        (client_id, client_secret_hash, client_name, redirect_uris, allowed_scopes, is_confidential, pkce_required, grant_types)
-        VALUES (?, ?, ?, ?, ?, ?, 1, ?)`)
-        .bind(clientId, secretHash, clientName, JSON.stringify(redirectUris), JSON.stringify(allowedScopes), confidential ? 1 : 0, JSON.stringify(grantTypes)).run();
+        (client_id, client_secret_hash, client_name, redirect_uris, allowed_scopes, allowed_claims, is_confidential, pkce_required, grant_types)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`)
+        .bind(clientId, secretHash, clientName, JSON.stringify(redirectUris), JSON.stringify(allowedScopes), JSON.stringify(allowedClaims), confidential ? 1 : 0, JSON.stringify(grantTypes)).run();
       if (result.meta.changes !== 1) return c.json({ error: 'Client already exists' }, 409);
     } catch { return c.json({ error: 'Client already exists' }, 409); }
     return c.json({
@@ -706,10 +721,40 @@ export function createOAuthBridgeApp(): Hono<{ Bindings: Env }> {
       client_name: clientName,
       redirect_uris: redirectUris,
       allowed_scopes: allowedScopes,
+      allowed_claims: allowedClaims,
+      // Per-client disclosure: the allowlisted UserInfo claims (aside from the
+      // implicit `sub`). Discovery's global claims_supported stays unchanged.
+      claims_supported: allowedClaims,
       is_confidential: confidential,
       pkce_required: true,
       grant_types: grantTypes,
     }, 201);
+  });
+
+  // Trusted update of a client's UserInfo claim allowlist. This route lives on
+  // the service-binding app only, never on the public OAuth origin.
+  admin.post('/api/flaxia/oauth/clients/claims', bodyLimit({ maxSize: 2048 }), async c => {
+    c.header('Cache-Control', 'no-store');
+    let body: Record<string, unknown>;
+    try { body = await c.req.json(); } catch { return c.json({ error: 'Invalid request' }, 400); }
+    if (!body || typeof body !== 'object' || Array.isArray(body) ||
+        typeof body.client_id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(body.client_id)) {
+      return c.json({ error: 'Invalid request' }, 400);
+    }
+    let allowedClaims: string[];
+    try {
+      allowedClaims = parseAllowedClaims(body.allowed_claims);
+    } catch (error) {
+      return c.json({ error: error instanceof InvalidClaimsError ? error.message : 'Invalid allowed_claims' }, 400);
+    }
+    const result = await c.env.DB.prepare('UPDATE oauth_clients SET allowed_claims = ? WHERE client_id = ? AND revoked_at IS NULL')
+      .bind(JSON.stringify(allowedClaims), body.client_id).run();
+    if (result.meta.changes !== 1) return c.json({ error: 'Client not found' }, 404);
+    return c.json({
+      client_id: body.client_id,
+      allowed_claims: allowedClaims,
+      claims_supported: allowedClaims,
+    });
   });
 
   admin.post('/api/flaxia/oauth/clients/revoke', bodyLimit({ maxSize: 512 }), async c => {

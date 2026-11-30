@@ -144,10 +144,16 @@ test('OAuth 2.0 / OpenID Connect provider', { timeout: 90000 }, async t => {
     redirect_uris: ['https://client.example/callback'],
     is_confidential: true,
     allowed_scopes: ['openid', 'profile', 'email', 'offline_access'],
+    allowed_claims: ['preferred_username', 'name', 'email', 'email_verified'],
   });
   assert.equal(confidentialResponse.status, 201);
   const confidentialClient = await confidentialResponse.json();
   assert.equal(confidentialClient.client_id, 'test-client');
+  // This allowlist matches what migration 0018 backfills for clients that
+  // existed before the per-client claims feature, so the UserInfo assertions
+  // below double as backwards-compatibility coverage.
+  assert.deepEqual(confidentialClient.allowed_claims, ['preferred_username', 'name', 'email', 'email_verified']);
+  assert.deepEqual(confidentialClient.claims_supported, ['preferred_username', 'name', 'email', 'email_verified']);
   assert.equal(confidentialClient.is_confidential, true);
   assert.equal(confidentialClient.pkce_required, true);
   assert.match(confidentialClient.client_secret, /^[A-Za-z0-9_-]{43}$/);
@@ -162,11 +168,34 @@ test('OAuth 2.0 / OpenID Connect provider', { timeout: 90000 }, async t => {
     redirect_uris: ['http://localhost:3000/callback'],
     is_confidential: false,
     allowed_scopes: ['openid', 'profile'],
+    allowed_claims: ['preferred_username'],
   });
   assert.equal(publicResponse.status, 201);
   const publicClient = await publicResponse.json();
   assert.equal(publicClient.is_confidential, false);
   assert.equal('client_secret' in publicClient, false);
+  assert.deepEqual(publicClient.allowed_claims, ['preferred_username']);
+
+  // A newly registered client is fail-closed: no allowlist means only `sub`.
+  const emptyClaimsResponse = await bridgePost('/api/flaxia/oauth/clients', {
+    client_id: 'no-claims-client',
+    client_name: 'No Claims',
+    redirect_uris: ['https://empty.example/callback'],
+    is_confidential: false,
+    allowed_scopes: ['openid', 'profile', 'email'],
+  });
+  assert.equal(emptyClaimsResponse.status, 201);
+  const emptyClaimsClient = await emptyClaimsResponse.json();
+  assert.deepEqual(emptyClaimsClient.allowed_claims, []);
+  assert.deepEqual(emptyClaimsClient.claims_supported, []);
+
+  // Unknown claims and malformed allowlists are refused at registration.
+  assert.equal((await bridgePost('/api/flaxia/oauth/clients', {
+    client_id: 'bad-claims', redirect_uris: ['https://client.example/callback'], allowed_claims: ['address'],
+  })).status, 400);
+  assert.equal((await bridgePost('/api/flaxia/oauth/clients', {
+    client_id: 'bad-claims', redirect_uris: ['https://client.example/callback'], allowed_claims: 'email',
+  })).status, 400);
 
   // ── CORS ─────────────────────────────────────────────────────────────────
   // A registered redirect URI origin may call the token endpoint from a
@@ -207,6 +236,20 @@ test('OAuth 2.0 / OpenID Connect provider', { timeout: 90000 }, async t => {
   assert.match(consent.consentHtml, /Test Client/);
   assert.match(consent.consentHtml, /Verify your identity|本人確認/);
   assert.match(consent.requestId, /^[A-Za-z0-9_-]{43}$/);
+  // The consent page discloses the actual UserInfo claims, not just scopes.
+  assert.match(consent.consentHtml, /Information shared with this application/);
+  assert.match(consent.consentHtml, /preferred_username/);
+  assert.match(consent.consentHtml, /Email address \(email\)/);
+  const emptyClaimsConsent = await authorize({
+    clientId: 'no-claims-client',
+    redirectUri: 'https://empty.example/callback',
+    scope: 'openid profile email',
+    autoApprove: false,
+    state: 'empty-consent',
+  });
+  assert.equal(emptyClaimsConsent.response.status, 200);
+  assert.match(emptyClaimsConsent.consentHtml, /Account identifier \(sub\)/);
+  assert.doesNotMatch(emptyClaimsConsent.consentHtml, /preferred_username|Email address \(email\)/);
 
   const denied = await authorize({ decision: 'deny', state: 'deny-state' });
   assert.equal(denied.response.status, 302);
@@ -301,6 +344,73 @@ test('OAuth 2.0 / OpenID Connect provider', { timeout: 90000 }, async t => {
   assert.equal(claims.email_verified, false);
   assert.equal((await get('/oauth/userinfo')).status, 401);
   assert.equal((await get('/oauth/userinfo', { Authorization: `Bearer ${'x'.repeat(43)}` })).status, 401);
+
+  // A client without an allowlist gets only `sub`, even with both scopes.
+  // The allowlist is an upper bound on top of the scope gate and can never
+  // add claims a scope did not grant.
+  const emptyAuth = await authorize({
+    clientId: 'no-claims-client',
+    redirectUri: 'https://empty.example/callback',
+    scope: 'openid profile email',
+    state: 'empty-claims',
+  });
+  assert.equal(emptyAuth.response.status, 302);
+  const emptyTokenResponse = await form('/oauth/token', {
+    grant_type: 'authorization_code',
+    code: redirectOf(emptyAuth.response).searchParams.get('code'),
+    redirect_uri: 'https://empty.example/callback',
+    client_id: 'no-claims-client',
+    code_verifier: emptyAuth.verifier,
+  });
+  assert.equal(emptyTokenResponse.status, 200);
+  const emptyTokens = await emptyTokenResponse.json();
+  assert.deepEqual(
+    await (await get('/oauth/userinfo', { Authorization: `Bearer ${emptyTokens.access_token}` })).json(),
+    { sub: 'oauth-user' },
+  );
+
+  // Scopes remain the primary gate even for a fully allowlisted client.
+  const openidOnlyAuth = await authorize({ scope: 'openid', state: 'openid-only' });
+  assert.equal(openidOnlyAuth.response.status, 302);
+  const openidOnlyTokenResponse = await form('/oauth/token', {
+    grant_type: 'authorization_code',
+    code: redirectOf(openidOnlyAuth.response).searchParams.get('code'),
+    redirect_uri: 'https://client.example/callback',
+    client_id: 'test-client',
+    client_secret: confidentialClient.client_secret,
+    code_verifier: openidOnlyAuth.verifier,
+  });
+  assert.equal(openidOnlyTokenResponse.status, 200);
+  const openidOnlyTokens = await openidOnlyTokenResponse.json();
+  assert.deepEqual(
+    await (await get('/oauth/userinfo', { Authorization: `Bearer ${openidOnlyTokens.access_token}` })).json(),
+    { sub: 'oauth-user' },
+  );
+
+  // ── Per-client claim allowlist updates ────────────────────────────────────
+  assert.equal((await bridgePost('/api/flaxia/oauth/clients/claims', { client_id: 'unknown-client', allowed_claims: ['email'] })).status, 404);
+  assert.equal((await bridgePost('/api/flaxia/oauth/clients/claims', { client_id: 'no-claims-client', allowed_claims: ['address'] })).status, 400);
+  assert.equal((await bridgePost('/api/flaxia/oauth/clients/claims', { client_id: 'no-claims-client', allowed_claims: 'email' })).status, 400);
+  const updatedClaims = await bridgePost('/api/flaxia/oauth/clients/claims', {
+    client_id: 'no-claims-client',
+    allowed_claims: ['name', 'email_verified', 'name', 'sub'],
+  });
+  assert.equal(updatedClaims.status, 200);
+  const updatedClaimsBody = await updatedClaims.json();
+  assert.deepEqual(updatedClaimsBody.allowed_claims, ['name', 'email_verified']);
+  assert.deepEqual(updatedClaimsBody.claims_supported, ['name', 'email_verified']);
+  // An already-issued access token reflects the new allowlist on next use.
+  assert.deepEqual(
+    await (await get('/oauth/userinfo', { Authorization: `Bearer ${emptyTokens.access_token}` })).json(),
+    { sub: 'oauth-user', name: 'OAuth User', email_verified: false },
+  );
+  assert.equal((await bridgePost('/api/flaxia/oauth/clients/claims', {
+    client_id: 'no-claims-client', allowed_claims: ['email'],
+  })).status, 200);
+  assert.deepEqual(
+    await (await get('/oauth/userinfo', { Authorization: `Bearer ${emptyTokens.access_token}` })).json(),
+    { sub: 'oauth-user', email: 'oauth@example.com' },
+  );
 
   // ── Single-use code ──────────────────────────────────────────────────────
   const reused = await form('/oauth/token', {
@@ -434,6 +544,8 @@ test('OAuth 2.0 / OpenID Connect provider', { timeout: 90000 }, async t => {
   assert.equal((await bridgePost('/api/flaxia/oauth/clients/revoke', { client_id: 'public-client' })).status, 200);
   assert.equal((await bridgePost('/api/flaxia/oauth/clients/revoke', { client_id: 'public-client' })).status, 200);
   assert.equal((await get('/oauth/userinfo', { Authorization: `Bearer ${publicTokens.access_token}` })).status, 401);
+  // A revoked client cannot have its allowlist updated.
+  assert.equal((await bridgePost('/api/flaxia/oauth/clients/claims', { client_id: 'public-client', allowed_claims: ['email'] })).status, 404);
   const revokedAuthorize = await authorize({ clientId: 'public-client', redirectUri: 'http://localhost:3000/callback' });
   assert.equal(revokedAuthorize.response.status, 400);
   assert.equal((await revokedAuthorize.response.json()).error, 'invalid_client');

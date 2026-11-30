@@ -13,6 +13,9 @@ export interface ConsentPageOptions {
   clientId: string;
   redirectUri: string;
   scopes: string[];
+  // The UserInfo claim names this client will actually receive (sub plus the
+  // intersection of its allowlist and the requested scopes).
+  claims: string[];
   username: string;
   displayName: string | null;
   requestId: string;
@@ -31,6 +34,13 @@ const LABELS: Record<ConsentLanguage, Record<string, string>> = {
     scope_profile: 'Read your username, display name and profile',
     scope_email: 'Read your email address',
     scope_offline_access: 'Stay connected after you leave',
+    sharedHeading: 'Information shared with this application:',
+    sharedNone: 'Only your account identifier',
+    claim_sub: 'Account identifier (sub)',
+    claim_preferred_username: 'Username (preferred_username)',
+    claim_name: 'Display name (name)',
+    claim_email: 'Email address (email)',
+    claim_email_verified: 'Email verification status (email_verified)',
     approve: 'Allow',
     deny: 'Deny',
     cancelHint: 'You can deny access and return to the application.',
@@ -47,6 +57,13 @@ const LABELS: Record<ConsentLanguage, Record<string, string>> = {
     scope_profile: 'ユーザー名・表示名・プロフィールの読み取り',
     scope_email: 'メールアドレスの読み取り',
     scope_offline_access: '離席後も接続を維持',
+    sharedHeading: 'このアプリケーションと共有される情報:',
+    sharedNone: 'アカウント識別子のみ',
+    claim_sub: 'アカウント識別子 (sub)',
+    claim_preferred_username: 'ユーザー名 (preferred_username)',
+    claim_name: '表示名 (name)',
+    claim_email: 'メールアドレス (email)',
+    claim_email_verified: 'メール確認状態 (email_verified)',
     approve: '許可',
     deny: '拒否',
     cancelHint: '拒否するとアプリケーションへ戻ります。',
@@ -76,6 +93,10 @@ function scopeLabel(language: ConsentLanguage, scope: string): string {
   return LABELS[language][`scope_${scope}`] ?? scope;
 }
 
+function claimLabel(language: ConsentLanguage, claim: string): string {
+  return LABELS[language][`claim_${claim}`] ?? claim;
+}
+
 export function renderConsentPage(options: ConsentPageOptions): string {
   const language = options.language;
   const labels = LABELS[language];
@@ -91,6 +112,10 @@ export function renderConsentPage(options: ConsentPageOptions): string {
   const scopeItems = [...new Set(options.scopes)]
     .map(scope => `<li>${escapeHtml(scopeLabel(language, scope))}</li>`)
     .join('');
+  const sharedClaims = [...new Set(options.claims)];
+  const claimItems = sharedClaims.length
+    ? sharedClaims.map(claim => `<li>${escapeHtml(claimLabel(language, claim))}</li>`).join('')
+    : `<li>${escapeHtml(labels.sharedNone)}</li>`;
 
   return `<!doctype html>
 <html lang="${language}"${theme ? ` data-theme="${theme}"` : ''}>
@@ -172,6 +197,8 @@ export function renderConsentPage(options: ConsentPageOptions): string {
       </div>
       <p><strong>${escapeHtml(labels.scopesHeading)}</strong></p>
       <ul>${scopeItems}</ul>
+      <p><strong>${escapeHtml(labels.sharedHeading)}</strong></p>
+      <ul>${claimItems}</ul>
       <form method="post" action="/oauth/authorize" class="actions">
         <input type="hidden" name="request_id" value="${escapeHtml(options.requestId)}" />
         <button class="approve" type="submit" name="decision" value="approve">${escapeHtml(labels.approve)}</button>

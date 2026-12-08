@@ -134,6 +134,14 @@ SRPの計算と主要な認証フローは[docs/api.md](docs/api.md)、OAuth / O
 
 移行手順とロールバックの注意事項は[docs/flaxia-migration.md](docs/flaxia-migration.md)を参照してください。脆弱性は公開Issueに書かず、[SECURITY.md](SECURITY.md)の手順で報告してください。
 
+## Credits
+
+- [Hono](https://hono.dev/) — HTTP フレームワーク
+- [Cloudflare Workers / D1](https://workers.cloudflare.com/) — 実行環境とデータベース
+- [SRP-6a (RFC 5054)](https://datatracker.ietf.org/doc/html/rfc5054) の設計と 2048-bit グループ
+- [Web Crypto API](https://developer.mozilla.org/docs/Web/API/Web_Crypto_API) — PBKDF2 などの暗号プリミティブ
+- [esbuild](https://esbuild.github.io/) / [TypeScript](https://www.typescriptlang.org/) — ビルドと型付け
+
 ## ライセンス
 
 [AGPL-3.0](LICENSE)

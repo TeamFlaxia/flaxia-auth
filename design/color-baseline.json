@@ -1,0 +1,4 @@
+{
+  "note": "Raw colour literals that predate the Flaxia design language. This list may only shrink. Regenerate only for a reviewed change: npx flaxia-design update",
+  "colors": []
+}

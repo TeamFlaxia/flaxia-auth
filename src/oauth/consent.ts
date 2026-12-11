@@ -127,46 +127,57 @@ export function renderConsentPage(options: ConsentPageOptions): string {
     <style>
       :root {
         color-scheme: light;
-        --bg: #f8fafc; --card: #ffffff; --border: #e2e8f0; --text: #0f172a;
-        --muted: #64748b; --primary: #10b981; --primary-fg: #022c22;
-        --danger: #dc2626; --danger-border: #fecaca; --chip: #f1f5f9;
+        --font-sans: "Noto Sans", monospace, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        --bg-primary: #ffffff; --bg-secondary: #f0fdf4; --bg-tertiary: #f0f0f0;
+        --border: #e2e8f0; --border-strong: #cbd5e1;
+        --text-primary: #0f172a; --text-muted: #64748b;
+        --primary: #16a34a; --primary-fg: #ffffff;
+        --danger: #ef4444; --danger-text: #dc2626; --danger-soft: rgba(239, 68, 68, 0.1);
+        --radius-md: 6px; --radius-xl: 12px; --radius-pill: 9999px;
+        --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.08);
       }
       :root[data-theme="dark"] {
         color-scheme: dark;
-        --bg: #111827; --card: #181d28; --border: #2e374d; --text: #f8fafc;
-        --muted: #94a3b8; --primary: #10b981; --primary-fg: #022c22;
-        --danger: #fca5a5; --danger-border: #7f1d1d; --chip: #212736;
+        --bg-primary: #000000; --bg-secondary: #0a0a0a; --bg-tertiary: #141414;
+        --border: #262626; --border-strong: #404040;
+        --text-primary: #f5f5f5; --text-muted: #a3a3a3;
+        --primary: #16a34a; --primary-fg: #ffffff;
+        --danger: #ef4444; --danger-text: #f87171; --danger-soft: rgba(239, 68, 68, 0.16);
+        --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.4);
       }
       @media (prefers-color-scheme: dark) {
         :root:not([data-theme="light"]) {
           color-scheme: dark;
-          --bg: #111827; --card: #181d28; --border: #2e374d; --text: #f8fafc;
-          --muted: #94a3b8; --primary: #10b981; --primary-fg: #022c22;
-          --danger: #fca5a5; --danger-border: #7f1d1d; --chip: #212736;
+          --bg-primary: #000000; --bg-secondary: #0a0a0a; --bg-tertiary: #141414;
+          --border: #262626; --border-strong: #404040;
+          --text-primary: #f5f5f5; --text-muted: #a3a3a3;
+          --primary: #16a34a; --primary-fg: #ffffff;
+          --danger: #ef4444; --danger-text: #f87171; --danger-soft: rgba(239, 68, 68, 0.16);
+          --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.4);
         }
       }
       * { box-sizing: border-box; }
       body {
         margin: 0; min-height: 100vh; display: grid; place-items: center;
-        padding: 2rem 1rem; background: var(--bg); color: var(--text);
-        font-family: "Noto Sans JP", system-ui, -apple-system, "Segoe UI", sans-serif;
+        padding: 2rem 1rem; background: var(--bg-secondary); color: var(--text-primary);
+        font-family: var(--font-sans);
         font-size: 15px; line-height: 1.7;
       }
       main {
-        width: 100%; max-width: 440px; padding: 28px; background: var(--card);
-        border: 1px solid var(--border); border-radius: 12px;
-        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+        width: 100%; max-width: 440px; padding: 28px; background: var(--bg-primary);
+        border: 1px solid var(--border); border-radius: var(--radius-xl);
+        box-shadow: var(--shadow-sm);
       }
-      .brand { color: var(--primary); font-weight: 700; letter-spacing: -0.02em; }
+      .brand { color: var(--text-primary); font-weight: 700; letter-spacing: -0.02em; }
       h1 { margin: 8px 0 4px; font-size: 20px; line-height: 1.4; }
       p { margin: 0 0 12px; }
-      .muted { color: var(--muted); font-size: 13px; }
+      .muted { color: var(--text-muted); font-size: 13px; }
       .account {
         display: flex; align-items: center; gap: 10px; margin: 18px 0;
-        padding: 10px 12px; background: var(--chip); border-radius: 8px;
+        padding: 10px 12px; background: var(--bg-tertiary); border-radius: var(--radius-md);
       }
       .avatar {
-        width: 32px; height: 32px; border-radius: 50%; display: grid;
+        width: 32px; height: 32px; border-radius: var(--radius-pill); display: grid;
         place-items: center; background: var(--primary); color: var(--primary-fg);
         font-weight: 700;
       }
@@ -174,12 +185,12 @@ export function renderConsentPage(options: ConsentPageOptions): string {
       li { margin: 4px 0; }
       .actions { display: grid; gap: 8px; }
       button {
-        width: 100%; height: 40px; border-radius: 8px; font: inherit;
+        width: 100%; height: 40px; border-radius: var(--radius-md); font: inherit;
         font-weight: 600; cursor: pointer;
       }
       .approve { border: 1px solid var(--primary); background: var(--primary); color: var(--primary-fg); }
-      .deny { border: 1px solid var(--danger-border); background: transparent; color: var(--danger); }
-      .deny:hover { background: rgba(239, 68, 68, 0.08); }
+      .deny { border: 1px solid var(--danger); background: transparent; color: var(--danger-text); }
+      .deny:hover { background: var(--danger-soft); }
       .footer { margin-top: 16px; text-align: center; }
     </style>
   </head>

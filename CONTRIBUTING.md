@@ -7,4 +7,7 @@ npm ci
 npm run typecheck
 ```
 
+UI の色は Flaxia デザイン言語（`@flaxia/design-language`）に従ってください。
+生の色リテラルを足すと `npm run check:design` が落ちます。
+
 セキュリティ上の問題は公開Issueに書かず、[SECURITY.md](SECURITY.md)の手順で報告してください。

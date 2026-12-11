@@ -1,0 +1,11 @@
+{
+  "baseline": "design/color-baseline.json",
+  "scan": ["public/login.html", "src/oauth/consent.ts"],
+  "mirrors": [
+    { "file": "public/login.html", "selector": ":root", "prefix": "", "theme": "light" },
+    { "file": "public/login.html", "selector": ":root[data-theme=\"dark\"]", "prefix": "", "theme": "dark" },
+    { "file": "src/oauth/consent.ts", "selector": ":root", "prefix": "", "theme": "light" },
+    { "file": "src/oauth/consent.ts", "selector": ":root[data-theme=\"dark\"]", "prefix": "", "theme": "dark" },
+    { "file": "src/oauth/consent.ts", "selector": ":root:not([data-theme=\"light\"])", "prefix": "", "theme": "dark" }
+  ]
+}

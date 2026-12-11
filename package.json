@@ -12,6 +12,7 @@
     "cf-typegen": "wrangler types",
     "typecheck": "wrangler types --check && tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
     "test": "node --experimental-strip-types --test --test-concurrency=1 tests/*.test.js tests/*.test.ts",
+    "check:design": "flaxia-design check --config design.config.json",
     "build": "esbuild src/web/login.ts --bundle --format=esm --outfile=public/auth.js",
     "oidc:verify": "node scripts/oidc-smoke.mjs",
     "pretest": "npm run build"
@@ -20,6 +21,7 @@
     "hono": "^4.13.16"
   },
   "devDependencies": {
+    "@flaxia/design-language": "file:vendor/flaxia-design-language-1.0.4.tgz",
     "@types/node": "^26.6.11",
     "esbuild": "^0.25.12",
     "typescript": "^6.0.3",

@@ -659,6 +659,42 @@ export async function handleVaultRequest(request: VaultRequest): Promise<VaultRe
   }
 
   // ─── QR device pairing ─────────────────────────────────────────────────────
+  if (path === '/devices/self') {
+    if (method !== 'POST') return { status: 405, body: { error: 'Method not allowed' } };
+    const id = input.id;
+    const label = input.label;
+    if (!(typeof id === 'string' && PAIRING_ID_PATTERN.test(id)) || !isValidLabel(label)) {
+      return { status: 400, body: { error: 'Invalid device registration' } };
+    }
+    if (!(await readEnvelope(db, userId))) return { status: 409, body: { error: 'vault_not_enabled' } };
+
+    const existing = await db
+      .prepare('SELECT id FROM device_keys WHERE id = ? AND user_id = ?')
+      .bind(id, userId)
+      .first();
+    if (existing) return { status: 200, body: { ok: true, id } };
+    const taken = await db.prepare('SELECT 1 FROM device_keys WHERE id = ?').bind(id).first();
+    if (taken) return { status: 409, body: { error: 'Device id conflict' } };
+
+    const active = await db
+      .prepare("SELECT COUNT(*) AS n FROM device_keys WHERE user_id = ? AND state = 'active'")
+      .bind(userId)
+      .first<{ n: number }>();
+    if ((active?.n ?? 0) >= MAX_ACTIVE_DEVICES) {
+      return { status: 409, body: { error: 'Device limit reached' } };
+    }
+
+    const inserted = await db
+      .prepare(
+        `INSERT INTO device_keys (id, user_id, label, state, peer_pub, wrapped_vk, expires_at, last_seen_at)
+         VALUES (?, ?, ?, 'active', '', '', '', ${NOW_SQL})`,
+      )
+      .bind(id, userId, label.trim())
+      .run();
+    if (!inserted.success) return { status: 500, body: { error: 'Failed to register device' } };
+    return { status: 201, body: { ok: true, id } };
+  }
+
   if (path === '/devices') {
     if (method === 'POST') {
       if (!isValidLabel(input.label)) return { status: 400, body: { error: 'Invalid device label' } };

@@ -138,6 +138,12 @@ test('Personal Vault is owned by Auth and uses the Auth session', { timeout: 900
   assert.equal(stored.vk_version, 1);
   assert.equal(stored.devices.length, 1);
   assert.equal(stored.devices[0].id, enableDevice);
+  const selfExisting = await request('/api/vault/devices/self', {
+    cookie,
+    body: { id: enableDevice, label: 'Primary' },
+  });
+  assert.equal(selfExisting.status, 200);
+  assert.deepEqual(await selfExisting.json(), { ok: true, id: enableDevice });
 
   assert.equal((await request('/api/vault/keys', { cookie, body: { ...envelope(), current_srp: await reauthProof() } })).status, 409);
   assert.equal((await request('/api/vault/keys', { method: 'PUT', cookie, body: { ...envelope(), vk_version: 9, current_srp: await reauthProof() } })).status, 409);

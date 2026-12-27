@@ -64,13 +64,14 @@ Vaultの暗号化はすべてブラウザで行います。Authが保存する�
 | Method | Path | 用途 |
 | --- | --- | --- |
 | GET | `/api/vault/keys` | 封筒と端末一覧。未作成時は `{ "enabled": false }` |
-| POST | `/api/vault/keys` | Vaultの有効化。`current_srp` が必要 |
+| POST | `/api/vault/keys` | Vaultのプロビジョニング（登録・初回パスワードログインUIが自動で実行）。`current_srp` が必要 |
 | PUT | `/api/vault/keys` | 封筒の更新。`current_srp` と `vk_version` が必要 |
 | GET | `/api/vault/items[?kind=...]` | アイテム一覧。`kind` 指定時のみ `payload` を含む |
 | PUT | `/api/vault/items/:id` | アイテムの作成・更新。`vk_version` は楽観ロック |
 | DELETE | `/api/vault/items/:id?vk_version=...` | アイテムの削除 |
 | DELETE | `/api/vault/items?kind=...&vk_version=...` | 指定kindの一括削除 |
 | POST | `/api/vault/keys/revoke-device` | 端末失効とVKローテーション。`current_srp`、`vk_version`、全アイテム鍵が必要 |
+| POST | `/api/vault/devices/self` | 初回パスワード解除時にこのブラウザ端末を登録（冪等、鍵素材なし） |
 | POST | `/api/vault/devices` | ペアリング開始。`{ "label", "peer_pub", "ttl_seconds"? }` |
 | GET | `/api/vault/devices` | 端末一覧 |
 | GET | `/api/vault/devices/:id` | ペアリング状態（`pending` / `active` / `expired`） |
@@ -183,7 +184,12 @@ OAuth 2.0 / OpenID Connect のエンドポイントは `/oauth/*` と `/.well-kn
 ## 復旧コードの登録
 
 `POST /api/auth/recovery/enroll` はログイン済みセッションと、現在のパスワードを
-証明する SRP の `current_srp` を必要とします。
+証明する SRP の `current_srp` を必要とします。Vault はデフォルトで有効で、登録 UI は
+24 語の BIP-39 リカバリーフレーズを生成し、アカウント復旧コードと Vault の REK の
+両方に使います。Vault 封筒はブラウザで導出し、同じサインアップ/初回パスワードログインの
+流れで `POST /api/vault/keys` に送信します。「Vault を有効化する」画面はありません。
+権威モードでこのリリースをデプロイする前に、旧 Flaxia D1 に未移行の `vault_keys` 行が
+残っていないことを確認してください（残っている場合は先に Flaxia 側の import を完了させる）。
 
 ```json
 {

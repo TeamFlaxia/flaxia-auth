@@ -284,7 +284,7 @@ test('Personal Vault is owned by Auth and uses the Auth session', { timeout: 900
 
   // Flaxia-specific item kinds (Mail identity and the E2EE recommendation
   // profile) are valid in the Auth-owned Vault as well.
-  for (const kind of ['mail_identity', 'recommendation_profile']) {
+  for (const kind of ['mail_identity', 'recommendation_profile', 'theia_provider_credential']) {
     const kindItemId = `kind_${kind.slice(0, 20).replace(/[^a-zA-Z0-9_-]/g, '_')}`;
     const kindItem = { item_key_wrapped: wrapped(), payload: wrapped(80), kind, vk_version: 4 };
     assert.equal(

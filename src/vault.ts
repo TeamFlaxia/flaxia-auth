@@ -70,6 +70,9 @@ const VAULT_ITEM_KINDS = new Set([
   // An OAuth connection credential. The token is encrypted here like every
   // other item, so Auth holds ciphertext it cannot read.
   'oauth_connection',
+  // Theia Workspace BYOK model provider credentials. Encrypted client-side;
+  // Auth stores ciphertext only.
+  'theia_provider_credential',
 ]);
 const DEFAULT_PAIRING_TTL_SECONDS = 600;
 const NOW_SQL = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";

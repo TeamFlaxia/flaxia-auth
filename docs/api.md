@@ -78,7 +78,7 @@ Vaultの暗号化はすべてブラウザで行います。Authが保存する�
 | POST | `/api/vault/devices/:id/approve` | `{ "approved_pub", "peer_pub", "wrapped_vk" }` で承認 |
 | DELETE | `/api/vault/devices/:id` | 保留中のペアリングのみ取り消し |
 
-アイテムは1アカウント200件、暗号文は1件128KB、合計5MBまでです。`kind` は `post_autosave`、`post_draft`、`private_note`、`personal_setting`、`recommendation_profile`、`mail_identity`、`oauth_connection` のいずれかです。`vk_version` が古い書き込みは409で拒否します。
+アイテムは1アカウント200件、暗号文は1件128KB、合計5MBまでです。`kind` は `post_autosave`、`post_draft`、`private_note`、`personal_setting`、`recommendation_profile`、`mail_identity`、`oauth_connection`、`theia_provider_credential` のいずれかです。`vk_version` が古い書き込みは409で拒否します。
 
 FlaxiaはService Bindingの `POST /api/flaxia/vault` に `{ "grant", "user_id", "method", "path", "query"?, "body"? }` を送ることで、同じVault APIを利用できます。`current_srp` はグラントに紐づく再認証チャレンジで検証されます。
 

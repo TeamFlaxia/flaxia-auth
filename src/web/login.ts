@@ -15,12 +15,10 @@ import {
 } from '../srp.ts';
 import { returnUriAllowed } from '../origin.ts';
 import { applyTranslations, detectLanguage, type MessageKey, setLanguage, t } from './i18n.ts';
+import { createVaultEnvelope, generateVaultRecoveryPhrase } from './vault.ts';
 
 const enc = (bytes: Uint8Array): string => btoa(String.fromCharCode(...bytes));
 const dec = (value: string): Uint8Array => Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
-const base64url = (bytes: Uint8Array): string =>
-  enc(bytes).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
-const randomCode = (bytes = 32): string => base64url(crypto.getRandomValues(new Uint8Array(bytes)));
 
 interface ApiResult {
   status: number;
@@ -205,9 +203,9 @@ async function registerAccount(username: string, displayName: string, password: 
   if (!response.ok) throw new Error(message(response.body, 'register.error_general'));
 }
 
-async function enrollRecovery(password: string, recoveryCode: string): Promise<void> {
+async function enrollRecovery(password: string, recoveryPhrase: string): Promise<void> {
   const salt = generateSalt();
-  const verifier = await computeVerifier(recoveryCode, salt, DEFAULT_SRP_KDF);
+  const verifier = await computeVerifier(recoveryPhrase, salt, DEFAULT_SRP_KDF);
   const response = await post('/api/auth/recovery/enroll', {
     salt: enc(salt),
     verifier: enc(verifier),
@@ -215,6 +213,30 @@ async function enrollRecovery(password: string, recoveryCode: string): Promise<v
     current_srp: await currentPasswordProof(password),
   });
   if (!response.ok) throw new Error(message(response.body, 'register.recovery_failed'));
+}
+
+async function vaultEnabled(): Promise<boolean | null> {
+  try {
+    const response = await fetch('/api/vault/keys', { credentials: 'include' });
+    if (!response.ok) return null;
+    const body = (await response.json().catch(() => ({}))) as { enabled?: unknown };
+    return body.enabled === true;
+  } catch {
+    return null;
+  }
+}
+
+// Vault is enabled by default: the account recovery phrase also unlocks the
+// encrypted vault (REK), so no separate "enable vault" step is shown. The
+// envelope is derived here in the browser; only ciphertext reaches the server.
+async function provisionVault(password: string, recoveryPhrase: string): Promise<void> {
+  const envelope = await createVaultEnvelope(password, recoveryPhrase);
+  const response = await post('/api/vault/keys', {
+    ...envelope,
+    current_srp: await currentPasswordProof(password),
+  });
+  if (response.status === 409) return;
+  if (!response.ok) throw new Error(message(response.body, 'register.vault_failed'));
 }
 
 async function finish(): Promise<void> {
@@ -256,6 +278,21 @@ async function start(): Promise<void> {
   const loginForm = byId<HTMLFormElement>('login-form');
   const registerForm = byId<HTMLFormElement>('register-form');
   const recoveryStep = byId('recovery-step');
+  let pending: { password: string } | null = null;
+
+  const showRecoveryStep = (password: string): void => {
+    pending = { password };
+    byId('recovery-code').textContent = generateVaultRecoveryPhrase();
+    byId<HTMLInputElement>('recovery-saved').checked = false;
+    heading.dataset.i18n = 'register.recovery_heading';
+    applyTranslations();
+    loginForm.hidden = true;
+    registerForm.hidden = true;
+    loginFooter.hidden = true;
+    registerFooter.hidden = true;
+    recoveryStep.hidden = false;
+    showError('');
+  };
   const loginFooter = byId('login-footer');
   const registerFooter = byId('register-footer');
   const passwordInput = byId<HTMLInputElement>('login-password');
@@ -316,6 +353,10 @@ async function start(): Promise<void> {
     try {
       if (recovery) await signInWithRecovery(username, secret);
       else await signIn(username, secret);
+      if (!recovery && (await vaultEnabled()) === false) {
+        showRecoveryStep(secret);
+        return;
+      }
       await finish();
     } catch (error) {
       showError((error as Error).message);
@@ -323,7 +364,6 @@ async function start(): Promise<void> {
     }
   });
 
-  let pending: { username: string; password: string } | null = null;
   registerForm.addEventListener('submit', async (event) => {
     event.preventDefault();
     showError('');
@@ -367,16 +407,7 @@ async function start(): Promise<void> {
     setBusy(registerForm, true, busy, idle);
     try {
       await registerAccount(username, displayName, password, email);
-      pending = { username, password };
-      byId('recovery-code').textContent = randomCode();
-      heading.dataset.i18n = 'register.recovery_heading';
-      applyTranslations();
-      loginForm.hidden = true;
-      registerForm.hidden = true;
-      loginFooter.hidden = true;
-      registerFooter.hidden = true;
-      recoveryStep.hidden = false;
-      showError('');
+      showRecoveryStep(password);
     } catch (error) {
       showError((error as Error).message);
       setBusy(registerForm, false, busy, idle);
@@ -395,7 +426,9 @@ async function start(): Promise<void> {
     button.disabled = true;
     button.textContent = t('register.recovery_finishing');
     try {
-      await enrollRecovery(pending.password, byId('recovery-code').textContent ?? '');
+      const phrase = byId('recovery-code').textContent ?? '';
+      await enrollRecovery(pending.password, phrase);
+      await provisionVault(pending.password, phrase);
       await finish();
     } catch (error) {
       showError((error as Error).message);

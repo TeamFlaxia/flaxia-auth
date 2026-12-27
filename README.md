@@ -29,7 +29,12 @@ src/oauth/     外部サービスへのOAuth接続（レジストリ、トラン
 src/session.ts セッションCookieとユーザー解決
 src/util.ts    共有ヘルパー
 src/srp.ts     SRP-6aとKDFの実装
+src/env.d.ts   Workerの環境型定義（型生成物）
 src/origin.ts  許可するOriginの定義
+scripts/       OIDCスモークテストなどの補助スクリプト
+vendor/        ローカル同梱の依存パッケージ（tgz）
+design/        デザイン言語のベースラインと設定
+public/        静的アセットとビルド済みブラウザ用スクリプト
 migrations/    D1スキーマとマイグレーション
 docs/          API、OAuth、移行設計、セキュリティレビュー
 tests/         認証・OAuth・接続・移行・競合・Vaultのテスト
@@ -37,7 +42,7 @@ tests/         認証・OAuth・接続・移行・競合・Vaultのテスト
 
 ## 開発
 
-Node.js 22とnpmを使います。
+Node.js 26とnpmを使います。
 
 ```sh
 npm ci

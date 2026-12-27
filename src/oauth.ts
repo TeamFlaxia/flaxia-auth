@@ -14,14 +14,16 @@
 //   - UserInfo, JWKS, discovery, revocation
 // Client registration and signing-key rotation are handled by the trusted
 // service-binding routes registered in createOAuthBridgeApp.
-import { Context, Hono } from 'hono';
+import type { Context } from 'hono';
+import { Hono } from 'hono';
 import { getCookie } from 'hono/cookie';
 import { bodyLimit } from 'hono/body-limit';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
-import { cookieName, sessionUser, User } from './session';
-import { constantTimeEqual, expiry, random, rateLimit, sha256url, trustedRequestIp } from './util';
-import { corsAnyOrigin, corsRegisteredOrigins } from './oauth/cors';
-import { detectConsentLanguage, renderConsentPage } from './oauth/consent';
+import type { User } from './session.ts';
+import { cookieName, sessionUser } from './session.ts';
+import { constantTimeEqual, expiry, random, rateLimit, sha256url, trustedRequestIp } from './util.ts';
+import { corsAnyOrigin, corsRegisteredOrigins } from './oauth/cors.ts';
+import { detectConsentLanguage, renderConsentPage } from './oauth/consent.ts';
 import { InvalidClaimsError, parseAllowedClaims, userInfoClaimsFor } from './oauth/claims.ts';
 import { publishedSigningKeys, signingKey } from './oauth/signing.ts';
 

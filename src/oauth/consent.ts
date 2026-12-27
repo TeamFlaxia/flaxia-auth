@@ -127,7 +127,8 @@ export function renderConsentPage(options: ConsentPageOptions): string {
     <style>
       :root {
         color-scheme: light;
-        --font-sans: "Noto Sans", monospace, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        --font-sans: "Noto Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        --nav-width: 240px; --nav-width-min: 200px; --nav-width-max: 350px;
         --bg-primary: #ffffff; --bg-secondary: #f0fdf4; --bg-tertiary: #f0f0f0;
         --border: #e2e8f0; --border-strong: #cbd5e1;
         --text-primary: #0f172a; --text-muted: #64748b;

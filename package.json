@@ -22,7 +22,7 @@
     "hono": "^4.13.16"
   },
   "devDependencies": {
-    "@flaxia/design-language": "file:vendor/flaxia-design-language-1.0.4.tgz",
+    "@flaxia/design-language": "file:vendor/flaxia-design-language-2.0.1.tgz",
     "@types/node": "^26.6.11",
     "esbuild": "^0.25.12",
     "typescript": "^6.0.3",

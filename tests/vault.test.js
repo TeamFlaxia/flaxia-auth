@@ -182,23 +182,49 @@ test('Personal Vault is owned by Auth and uses the Auth session', { timeout: 900
   assert.equal(pairing.status, 201);
   const pairingRow = await pairing.json();
   assert.match(pairingRow.id, /^[A-Za-z0-9_-]{16,40}$/);
-  assert.equal((await (await request(`/api/vault/devices/${pairingRow.id}`, { method: 'GET', cookie })).json()).state, 'pending');
+  const pairingState = async () =>
+    (await (await request(`/api/vault/devices/${pairingRow.id}`, { method: 'GET', cookie })).json()).state;
+  assert.equal(await pairingState(), 'pending');
+  const approveBody = overrides => ({
+    approved_pub: encode(randomBytes(32)),
+    peer_pub: peer,
+    wrapped_vk: wrapped(),
+    ...overrides,
+  });
+  for (const badVersion of [undefined, 0, -1, 1.5, '2']) {
+    const body = approveBody(badVersion === undefined ? {} : { vk_version: badVersion });
+    assert.equal(
+      (await request(`/api/vault/devices/${pairingRow.id}/approve`, { cookie, body })).status,
+      400,
+      String(badVersion),
+    );
+  }
+  assert.equal(await pairingState(), 'pending');
+  const staleApprove = await request(`/api/vault/devices/${pairingRow.id}/approve`, {
+    cookie,
+    body: approveBody({ vk_version: 1 }),
+  });
+  assert.equal(staleApprove.status, 409);
+  assert.equal((await staleApprove.json()).error, 'pairing_stale_key');
+  assert.equal(await pairingState(), 'pending');
   assert.equal((await request(`/api/vault/devices/${pairingRow.id}/approve`, {
     cookie,
-    body: { approved_pub: encode(randomBytes(32)), peer_pub: encode(randomBytes(32)), wrapped_vk: wrapped() },
+    body: approveBody({ peer_pub: encode(randomBytes(32)), vk_version: 2 }),
   })).status, 403);
   const approved = await request(`/api/vault/devices/${pairingRow.id}/approve`, {
     cookie,
-    body: { approved_pub: encode(randomBytes(32)), peer_pub: peer, wrapped_vk: wrapped() },
+    body: approveBody({ vk_version: 2 }),
   });
   assert.equal(approved.status, 200);
   const pairingActive = await (await request(`/api/vault/devices/${pairingRow.id}`, { method: 'GET', cookie })).json();
   assert.equal(pairingActive.state, 'active');
   assert.equal(typeof pairingActive.wrapped_vk, 'string');
-  assert.equal((await request(`/api/vault/devices/${pairingRow.id}/approve`, {
+  const reusedApprove = await request(`/api/vault/devices/${pairingRow.id}/approve`, {
     cookie,
-    body: { approved_pub: encode(randomBytes(32)), peer_pub: peer, wrapped_vk: wrapped() },
-  })).status, 409);
+    body: approveBody({ vk_version: 2 }),
+  });
+  assert.equal(reusedApprove.status, 409);
+  assert.equal((await reusedApprove.json()).error, 'pairing_already_used');
   assert.equal((await request(`/api/vault/devices/${pairingRow.id}`, { method: 'DELETE', cookie })).status, 403);
 
   const pending = await request('/api/vault/devices', {
@@ -284,7 +310,7 @@ test('Personal Vault is owned by Auth and uses the Auth session', { timeout: 900
 
   // Flaxia-specific item kinds (Mail identity and the E2EE recommendation
   // profile) are valid in the Auth-owned Vault as well.
-  for (const kind of ['mail_identity', 'recommendation_profile', 'theia_provider_credential']) {
+  for (const kind of ['mail_identity', 'recommendation_profile', 'theia_provider_credential', 'theia_memory']) {
     const kindItemId = `kind_${kind.slice(0, 20).replace(/[^a-zA-Z0-9_-]/g, '_')}`;
     const kindItem = { item_key_wrapped: wrapped(), payload: wrapped(80), kind, vk_version: 4 };
     assert.equal(
@@ -294,6 +320,17 @@ test('Personal Vault is owned by Auth and uses the Auth session', { timeout: 900
     );
     const kindPayloads = await (await request(`/api/vault/items?kind=${kind}`, { method: 'GET', cookie })).json();
     assert.equal(kindPayloads.items[0].kind, kind);
+    assert.equal(kindPayloads.items[0].payload, kindItem.payload);
+    assert.equal(
+      (await request(`/api/vault/items/${kindItemId}?vk_version=4`, { method: 'DELETE', cookie })).status,
+      200,
+      kind,
+    );
+    assert.equal(
+      (await request(`/api/vault/items/${kindItemId}?vk_version=4`, { method: 'DELETE', cookie })).status,
+      404,
+      kind,
+    );
   }
 
   // Service-bound access uses the same store and a grant-bound proof, so

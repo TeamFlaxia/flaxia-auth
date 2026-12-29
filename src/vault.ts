@@ -73,6 +73,9 @@ const VAULT_ITEM_KINDS = new Set([
   // Theia Workspace BYOK model provider credentials. Encrypted client-side;
   // Auth stores ciphertext only.
   'theia_provider_credential',
+  // Theia Workspace memory items. Encrypted client-side; Auth stores
+  // ciphertext only.
+  'theia_memory',
 ]);
 const DEFAULT_PAIRING_TTL_SECONDS = 600;
 const NOW_SQL = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
@@ -750,6 +753,9 @@ export async function handleVaultRequest(request: VaultRequest): Promise<VaultRe
     if (!isValidB64(input.approved_pub, 32)) return { status: 400, body: { error: 'Invalid pairing public key' } };
     if (!isValidB64(input.peer_pub, 32)) return { status: 400, body: { error: 'Invalid QR public key' } };
     if (!isValidWrappedKey(input.wrapped_vk)) return { status: 400, body: { error: 'Invalid wrapped vault key' } };
+    if (!isVersion(input.vk_version)) {
+      return { status: 400, body: { error: 'Invalid vault key version' } };
+    }
 
     const id = approveMatch[1] ?? '';
     const row = await readDevice(db, userId, id);
@@ -759,15 +765,42 @@ export async function handleVaultRequest(request: VaultRequest): Promise<VaultRe
     // The QR carries the joiner's public key; approval must prove possession.
     if (input.peer_pub !== row.peer_pub) return { status: 403, body: { error: 'pairing_peer_mismatch' } };
 
+    // Approval hands the approver's current VK to the joiner, so a stale
+    // version would activate a device whose wrapped VK is already unreachable.
+    const currentEnvelope = await readEnvelope(db, userId);
+    if (!currentEnvelope) return { status: 409, body: { error: 'vault_not_enabled' } };
+    if (input.vk_version !== currentEnvelope.vk_version) {
+      return { status: 409, body: { error: 'pairing_stale_key' } };
+    }
+
     const updated = await db
       .prepare(
         `UPDATE device_keys
          SET state = 'active', approved_pub = ?, wrapped_vk = ?, last_seen_at = ${NOW_SQL}
-         WHERE id = ? AND user_id = ? AND state = 'pending' AND peer_pub = ?`,
+         WHERE id = ? AND user_id = ? AND state = 'pending' AND peer_pub = ?
+           AND EXISTS (SELECT 1 FROM vault_keys WHERE user_id = ? AND vk_version = ?)`,
       )
-      .bind(input.approved_pub as string, input.wrapped_vk as string, id, userId, input.peer_pub as string)
+      .bind(
+        input.approved_pub as string,
+        input.wrapped_vk as string,
+        id,
+        userId,
+        input.peer_pub as string,
+        userId,
+        input.vk_version,
+      )
       .run();
     if (!updated.success || updated.meta.changes === 0) {
+      const latestRow = await readDevice(db, userId, id);
+      if (!latestRow) return { status: 404, body: { error: 'Pairing not found' } };
+      if (latestRow.state !== 'pending') {
+        return { status: 409, body: { error: 'pairing_already_used' } };
+      }
+      const latestEnvelope = await readEnvelope(db, userId);
+      if (!latestEnvelope) return { status: 409, body: { error: 'vault_not_enabled' } };
+      if (latestEnvelope.vk_version !== input.vk_version) {
+        return { status: 409, body: { error: 'pairing_stale_key' } };
+      }
       return { status: 409, body: { error: 'pairing_already_used' } };
     }
     return { status: 200, body: { ok: true } };
